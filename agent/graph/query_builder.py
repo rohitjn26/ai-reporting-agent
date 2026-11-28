@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from functools import lru_cache
 from typing import Any, Callable, Optional
 
@@ -135,6 +136,10 @@ Rules:
 - Member names are fully qualified: "cube.member". Use ONLY members that appear in the schema.
 - Measures come from Measures; grouping/axis fields come from Dimensions.
 - For trends over time, use time_dimensions with a granularity (day/week/month/quarter/year).
+- A time window in the request ("last 2 years", "in 2024", "since March", "Q3 2025") goes in
+  that time dimension's `dateRange`: a relative string Cube understands ("last 2 years",
+  "last 6 months", "this year") or [from, to] dates. Never put dates or time windows in
+  `filters`.
 - For "top N" / "highest" / "lowest", set order (member -> asc|desc) AND limit.
 - Read each field's description — it lists synonyms (e.g. revenue = sales = earnings).
 - Do NOT invent fields, filters, or metrics that weren't asked for.
@@ -221,6 +226,25 @@ def _flat_filters(filters: list) -> list[dict]:
     return out
 
 
+# A request that names a time window: last/past/next N units, this/previous unit, a year,
+# a quarter, since/between/from ... a date, year-to-date and friends.
+_PERIOD = re.compile(
+    r"\b(?:last|past|previous|next|this|current)\s+(?:\d+\s+)?(?:day|week|month|quarter|year)s?\b"
+    r"|\b(?:19|20)\d{2}\b|\bq[1-4]\b|\b(?:ytd|mtd|qtd|year[- ]to[- ]date|today|yesterday)\b"
+    r"|\b(?:since|between|from|until|before|after)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*",
+    re.I)
+
+
+def period_problem(request: str, query: dict) -> str | None:
+    """The request names a time window but the query has no dateRange: a problem to repair
+    (the model otherwise returns every year and describes only the ones asked for)."""
+    m = _PERIOD.search(request or "")
+    if not m or any(td.get("dateRange") for td in query.get("time_dimensions", [])):
+        return None
+    return (f"the request names a time window ('{m.group(0)}') but no time_dimensions entry has a "
+            "dateRange — add one, e.g. \"last 2 years\" or [\"2024-01-01\", \"2025-12-31\"]")
+
+
 def validate_query(query: dict, metadata: list[dict]) -> list[str]:
     """Return human-readable problems; empty list means the query is well-formed
     against the live schema. This is the runtime twin of the eval invariant."""
@@ -246,6 +270,14 @@ def validate_query(query: dict, metadata: list[dict]) -> list[str]:
         mem = f.get("member")
         if mem and mem not in known:
             problems.append(f"filter references unknown member '{mem}'")
+
+    # time windows belong in time_dimensions[].dateRange; a time filter is how the model
+    # ends up writing "{'operator': 'inDateRange', ...}" as a text value
+    time_dims = {m["name"] for c in metadata for m in c.get("dimensions", []) if m.get("type") == "time"}
+    for f in _flat_filters(query.get("filters", [])):
+        if f.get("member") in time_dims:
+            problems.append(f"filter on time dimension '{f['member']}' — put the time window in "
+                            "time_dimensions[].dateRange instead, and remove this filter")
 
     # containment: a query must never span two views — Cube can't join across them.
     referenced = set(query.get("measures", [])) | set(query.get("dimensions", []))
@@ -421,16 +453,19 @@ def build_query(
     schema_text = render_schema(view_meta)
     examples = _get_examples(examples_fn, request, view_meta)
 
+    def check(q: dict) -> list[str]:
+        return validate_query(q, view_meta) + [p for p in [period_problem(request, q)] if p]
+
     result = _invoke(llm, request, schema_text, context, None, None, examples, config)
     query = result.to_query()
-    problems = validate_query(query, view_meta)
+    problems = check(query)
 
     repairs = 0
     # a repair can't conjure a member that doesn't exist, so don't retry when parts are missing
     while problems and repairs < max_repairs and not result.missing:
         result = _invoke(llm, request, schema_text, context, query, problems, examples, config)
         query = result.to_query()
-        problems = validate_query(query, view_meta)
+        problems = check(query)
         repairs += 1
 
     problems += [f"no field in the schema for: {m}" for m in result.missing]

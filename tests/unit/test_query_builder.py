@@ -1,4 +1,6 @@
 """Offline tests for the build_query component (no network — fake LLM)."""
+import pytest
+
 from graph import query_builder as qb
 
 
@@ -292,3 +294,35 @@ def test_router_is_told_which_view_the_conversation_uses():
     seen.clear()
     qb.select_view("and by country?", MULTI, llm=Spy(), previous_view="gone_view")   # not in schema
     assert not any("has been using" in t for t in seen)
+
+
+# ── time windows ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("request_text,named", [
+    ("freight charges for last 2 years", True), ("revenue in 2024", True), ("orders this month", True),
+    ("sales since March", True), ("Q3 revenue", True), ("revenue year to date", True),
+    ("revenue by country", False), ("top 10 customers", False), ("orders per day of week", False)])
+def test_a_named_time_window_needs_a_date_range(request_text, named):
+    q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
+    assert (qb.period_problem(request_text, q) is not None) == named
+    q["time_dimensions"][0]["dateRange"] = "last 2 years"
+    assert qb.period_problem(request_text, q) is None
+
+
+def test_a_filter_on_a_time_dimension_is_a_problem():
+    q = {"measures": ["orders.count"], "filters": [
+        {"member": "orders.created_at", "operator": "equals",
+         "values": ["{'operator': 'inDateRange', 'values': ['2023-11-01', '2025-12-31']}"]}]}
+    assert any("dateRange" in p for p in qb.validate_query(q, META))
+
+
+def test_build_query_repairs_a_missing_date_range():
+    llm = FakeLLM(
+        qb.CubeQuery(measures=["orders.total_revenue"],
+                     time_dimensions=[qb.TimeDimension(dimension="orders.created_at", granularity="year")]),
+        qb.CubeQuery(measures=["orders.total_revenue"],
+                     time_dimensions=[qb.TimeDimension(dimension="orders.created_at", granularity="year",
+                                                       dateRange="last 2 years")]))
+    q = qb.build_query("revenue for the last 2 years", META, llm=llm)
+    assert llm.calls == 2 and q["time_dimensions"][0]["dateRange"] == "last 2 years"
+    assert "_validation_problems" not in q

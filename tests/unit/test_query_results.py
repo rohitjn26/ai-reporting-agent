@@ -207,3 +207,10 @@ async def test_an_empty_ranged_result_says_what_period_the_data_covers(monkeypat
     assert "from 2019-01 to 2025-12" in out["note"] and "last 2 months" in out["note"]
     full = json.dumps({"row_count": 3, "rows": [1, 2, 3]})
     assert await agent._with_data_span(q, full) == full                  # only empty results
+
+
+def test_inline_leaves_dollar_signs_inside_labels_alone():
+    from graph import agent
+    sql = "SELECT CASE WHEN v < $1 THEN '1: under $250' ELSE '$2,500+' END FROM t WHERE d >= $2"
+    assert agent._inline(sql, [250, "2024-01-01"]) == \
+        "SELECT CASE WHEN v < '250' THEN '1: under $250' ELSE '$2,500+' END FROM t WHERE d >= '2024-01-01'"

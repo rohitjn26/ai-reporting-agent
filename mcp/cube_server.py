@@ -4,7 +4,7 @@ Exposes: get_cube_metadata, query_cube
 SSE endpoint:    http://0.0.0.0:5001/sse
 Health endpoint: http://0.0.0.0:5001/health
 """
-import asyncio, logging, os, json, urllib.parse
+import asyncio, logging, os, json, re, urllib.parse
 import httpx
 
 
@@ -134,9 +134,12 @@ def _inline_sql_params(sql: str, params: list) -> str:
             return str(v)
         return "'" + str(v).replace("'", "''") + "'"
 
-    for i in range(len(params), 0, -1):
-        sql = sql.replace(f"${i}", render(params[i - 1]))
-    return sql
+    # only outside quoted strings: a label like '$2,500+' is not parameter 2
+    def fill(part: str) -> str:
+        return re.sub(r"\$(\d+)(?!\d)", lambda m: render(params[int(m.group(1)) - 1])
+                      if 0 < int(m.group(1)) <= len(params) else m.group(0), part)
+    parts = re.split(r"('(?:[^']|'')*')", sql)
+    return "".join(p if i % 2 else fill(p) for i, p in enumerate(parts))
 
 
 @mcp.tool()

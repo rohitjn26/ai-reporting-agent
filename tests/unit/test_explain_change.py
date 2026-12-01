@@ -29,6 +29,14 @@ def _patch_cube(monkeypatch, facts=FACTS, meta=META):
             {**td, "dateRange": [f"{d}T00:00:00.000" for d in td["dateRange"]]}
             for td in q["time_dimensions"] if td.get("dateRange")]}}
 
+    async def no_joins():            # one cube: every dimension is on it
+        return []
+
+    async def plans(q):
+        return None
+
+    monkeypatch.setattr(agent, "_library_configs", no_joins)
+    monkeypatch.setattr(agent, "_plan_error", plans)
     monkeypatch.setattr(agent, "_fetch_cube_metadata", fetch_meta)
     monkeypatch.setattr(agent, "_cube_load", load)
     return cube

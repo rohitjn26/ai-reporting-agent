@@ -812,19 +812,9 @@ async def explain_change(
                 return json.dumps({"period": current, "compare_period": previous,
                                    "compare_basis": basis, **_gap_out(gap, "before", "after")},
                                   default=str)
-            report = await drill.rank_change(scope, view_meta, run, time_dimension=time_dimension,
-                                             period=current, compare_period=previous,
-                                             distances=distances, stats=col_stats)
-            inside = None
+            report, inside = await _change_on_cells(run, view_meta, col_stats, measure, time_dimension,
+                                                    filters, current, previous)
             top = report.rankings[0] if report.rankings else None
-            if top and top.members[0].value != drill.OTHER:
-                segment = {top.candidate.member: top.members[0].value}
-                sub = {**scope, "filters": filters + [drill.segment_filter(*next(iter(segment.items())))]}
-                inside = {"segment": segment,
-                          "drivers": _drivers(await drill.rank_change(
-                              sub, view_meta, run, time_dimension=time_dimension,
-                              period=current, compare_period=previous, max_candidates=12,
-                              distances=distances, stats=col_stats), 2, 3)}
         except drill.NotAdditive as e:
             return json.dumps({"error": str(e), "instruction": (
                 "Tell the user this measure is an average, ratio or distinct count, which "
@@ -944,11 +934,15 @@ def _time_label(value: Any, granularity: str) -> str:
 
 
 def _inline(sql: str, params: list) -> str:
-    """Cube's $1.. placeholders filled in as literals (for EXPLAIN only)."""
-    for i in range(len(params), 0, -1):
-        v = params[i - 1]
-        sql = sql.replace(f"${i}", "NULL" if v is None else "'" + str(v).replace("'", "''") + "'")
-    return sql
+    """Cube's $1.. placeholders filled in as literals (for EXPLAIN only) — outside quoted
+    strings, so a label like '$2,500+' isn't mistaken for parameter 2."""
+    def fill(part: str) -> str:
+        return re.sub(r"\$(\d+)(?!\d)", lambda m: (
+            ("NULL" if params[int(m.group(1)) - 1] is None
+             else "'" + str(params[int(m.group(1)) - 1]).replace("'", "''") + "'")
+            if 0 < int(m.group(1)) <= len(params) else m.group(0)), part)
+    parts = re.split(r"('(?:[^']|'')*')", sql)       # odd indexes are quoted strings
+    return "".join(p if i % 2 else fill(p) for i, p in enumerate(parts))
 
 
 async def _plan_error(q: dict) -> str | None:
@@ -972,14 +966,81 @@ async def _plan_error(q: dict) -> str | None:
     return None
 
 
+def _ordered_candidates(scope: dict, view_meta: list[dict], stats, start: str, graph: dict,
+                        exclude=()) -> list[str]:
+    """Category dimensions to split by, nearest cube to the grain first (per item: products
+    and sellers before customers), fewest values first within a distance — cheap to fetch
+    and splits that read well. Join safety is applied later (tree.pick_candidates)."""
+    dims_meta = {d["name"]: d for v in view_meta for d in v.get("dimensions", [])}
+    dist = tree.hops(start, graph)
+    names = [c.member for c in drill.candidates(scope, view_meta, None, stats)
+             if not c.is_time and c.member not in exclude]
+    names.sort(key=lambda n: (dist.get(drill._source_cube(dims_meta[n]), 99) if n in dims_meta else 99,
+                              getattr((stats or {}).get(n), "distinct", None) or 10))
+    return names
+
+
+async def _library_configs() -> list[dict]:
+    async with httpx.AsyncClient(timeout=10) as c:
+        r = await c.get(f"{LIBRARY_API}/v1/CUBE_CONFIG")
+        r.raise_for_status()
+    return r.json().get("data", [])
+
+
+async def _change_on_cells(run, view_meta, stats, measure: str, time_dimension: str,
+                           filters: list[dict], current: list, previous: list):
+    """explain_change for a total, from one cells query per period (sum of the measure by
+    every candidate at once) instead of one query per dimension per period; candidates
+    are the safe-join ones the driver tree uses. -> (ChangeReport, inside_top or None)."""
+    if not drill.is_additive(measure, view_meta):
+        raise drill.NotAdditive(f"'{measure}' isn't a sum or count, so it can't be split into "
+                                "per-segment contributions")
+    graph = tree.join_graph(await _library_configs())
+    start = drill.measure_cube({"measures": [measure]}, view_meta)
+    safe, fans = tree.safe_cubes(start, graph)
+    ordered = _ordered_candidates({"measures": [measure], "filters": filters}, view_meta, stats, start, graph)
+    picked, skipped = tree.pick_candidates(ordered, view_meta, safe, fans, stats, 2)
+
+    def q(period):
+        return {"measures": [measure], "dimensions": picked, "filters": filters, "limit": tree.CELL_LIMIT,
+                "time_dimensions": [{"dimension": time_dimension, "dateRange": period}]}
+
+    for _ in range(4):
+        if await _plan_error(q(current)):   # a broken field would sink the query: drop it
+            bad = {c: e for c in picked if (e := await _plan_error({**q(current), "dimensions": [c], "limit": 1}))}
+            if not bad:
+                raise CubeQueryError((await _plan_error(q(current)))[:300])
+            for c, e in bad.items():
+                picked.remove(c)
+                skipped[c] = f"its SQL fails: {e[:120]}"
+            continue
+        base_rows, cur_rows = await asyncio.gather(run(q(previous)), run(q(current)))
+        if max(len(base_rows), len(cur_rows)) >= tree.CELL_LIMIT and picked:
+            skipped[picked.pop()] = "left out: too many combinations"
+            continue
+        break
+    cells = lambda rows: {tuple(r.get(d) for d in picked): drill._num(r.get(measure)) for r in rows}
+    base_c, cur_c = cells(base_rows), cells(cur_rows)
+    agg = drill._agg_type(measure, view_meta)
+    report = drill.change_from_cells(measure, picked, base_c, cur_c, agg, skipped=skipped)
+    inside = None
+    top = report.rankings[0] if report.rankings else None
+    if top and top.members[0].value != drill.OTHER:   # the same breakdown inside the top member: no query
+        i, v = picked.index(top.candidate.member), top.members[0].value
+        keep = lambda c: {k: x for k, x in c.items() if k[i] == v}
+        rest = [d for d in picked if d != top.candidate.member]
+        drop = lambda c: {tuple(x for j, x in enumerate(k) if j != i): val for k, val in c.items()}
+        inside = {"segment": {top.candidate.member: v},
+                  "drivers": _drivers(drill.change_from_cells(measure, rest, drop(keep(base_c)),
+                                                              drop(keep(cur_c)), agg), 2, 3)}
+    return report, inside
+
+
 async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_item):
     """Everything explain_average fetches: (cells, candidates, ordered dims, notes) or an
     error dict. One cells query (cached), plus a couple of small ones to size it."""
     view = measure.split(".")[0]
-    async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.get(f"{LIBRARY_API}/v1/CUBE_CONFIG")
-        r.raise_for_status()
-    configs = r.json().get("data", [])
+    configs = await _library_configs()
     graph = tree.join_graph(configs)
     mcube = drill.measure_cube({"measures": [measure]}, view_meta)
     dims_meta = {d["name"]: d for v in view_meta for d in v.get("dimensions", [])}
@@ -1031,14 +1092,8 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
     if value:   # the value's own cube is reached per item; the add-up check guards it
         safe.add(drill._source_cube(dims_meta[value]))
     scope = {"measures": [measure], "filters": filters}
-    # nearest cubes to the grain first (per item: products and sellers before customers);
-    # within a cube, the stats-based order drill.candidates gives
-    dist = tree.hops(start, graph)
-    ordered_names = [c.member for c in drill.candidates(scope, view_meta, None, stats)
-                     if not c.is_time and c.member not in (value, (compare or {}).get("dimension"))]
-    # within a distance, fewest values first: cheap to fetch, and splits that read well
-    ordered_names.sort(key=lambda n: (dist.get(drill._source_cube(dims_meta[n]), 99) if n in dims_meta else 99,
-                                      getattr((stats or {}).get(n), "distinct", None) or 10))
+    ordered_names = _ordered_candidates(scope, view_meta, stats, start, graph,
+                                        exclude=(value, (compare or {}).get("dimension")))
 
     # one time bucket, coarse enough for ≤ ~24 buckets over the data's range
     time_dim, gran, n_buckets = None, None, 1

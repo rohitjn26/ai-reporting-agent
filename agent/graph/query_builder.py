@@ -238,11 +238,22 @@ _PERIOD = re.compile(
     re.I)
 
 
+# Relative windows only — a year in `context` is usually the agent's own commentary
+# ("Oct-Nov 2026 returned nothing"), not a window to apply.
+_RELATIVE = re.compile(
+    r"\b(?:last|past|previous|next|this|current)\s+(?:" + _NUMBER + r"\s+)?(?:day|week|month|quarter|year)s?\b"
+    r"|\b(?:recent|recently|lately|ytd|mtd|qtd|year[- ]to[- ]date)\b", re.I)
+_ALL_TIME = re.compile(r"\b(?:all|entire|whole|full)\s+(?:the\s+)?(?:data|time|history|period|range)\b"
+                       r"|\ball\s+available\b|\bno\s+date\s+(?:range|restriction|filter)\b", re.I)
+
+
 def period_problem(request: str, query: dict, context: str | None = None) -> str | None:
-    """The request (or the context the agent carried over from earlier turns) names a
-    time window but the query has no dateRange: a problem to repair (the model otherwise
-    returns every year and describes only the ones asked for)."""
-    m = _PERIOD.search(request or "") or _PERIOD.search(context or "")
+    """The request (or a relative window the agent carried over in `context`) names a time
+    window but the query has no dateRange: a problem to repair (the model otherwise returns
+    every year and describes only the ones asked for). "All data" turns it off."""
+    if _ALL_TIME.search(request or ""):
+        return None
+    m = _PERIOD.search(request or "") or _RELATIVE.search(context or "")
     if not m or any(td.get("dateRange") for td in query.get("time_dimensions", [])):
         return None
     return (f"the request names a time window ('{m.group(0)}') but no time_dimensions entry has a "

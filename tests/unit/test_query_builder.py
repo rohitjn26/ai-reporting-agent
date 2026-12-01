@@ -334,3 +334,10 @@ def test_a_window_carried_over_in_context_counts_too():
     q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
     assert qb.period_problem("freight by month", q) is None
     assert qb.period_problem("freight by month", q, context="user asked for the last 2 years") is not None
+
+
+def test_years_in_context_are_commentary_and_all_data_turns_the_check_off():
+    q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
+    assert qb.period_problem("freight by month", q, context="Oct-Nov 2026 returned nothing") is None
+    assert qb.period_problem("freight by month for all data available", q) is None
+    assert qb.period_problem("show the whole history of 2024 freight", q) is None

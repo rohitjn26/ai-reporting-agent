@@ -104,7 +104,8 @@ Always call create_chart at the end — the user expects a visual result.
 query_cube shows you every row only for small results; for big ones you see a preview
 and row_count. Never summarise, bucket or total rows you cannot see — if the user needs
 a rollup, call build_query again for an aggregated query.
-Describe exactly what the result and chart contain. If they cover more than the user
+Describe exactly what the result and chart contain — when describing a series, take its
+lowest and highest values from the rows themselves (e.g. "$3.1M-$10.8M, peaking in Nov"). If they cover more than the user
 asked (all years when they asked for the last 2), don't describe the subset as if the
 chart showed it — call build_query again with the right range and chart that. Keep what
 the data shows apart from outside explanations: "orders double in Nov-Dec while freight
@@ -1210,6 +1211,33 @@ async def explain_average(
     return json.dumps(await _on_engine(measure, work), default=str)
 
 
+async def _with_data_span(query: dict, out: str) -> str:
+    """An empty result for a date range gets the months the data actually covers, so the
+    agent can say "this data runs Jan 2019 - Dec 2025" instead of guessing — relative
+    ranges ("last 2 months") count back from today, which may be past the data."""
+    try:
+        parsed = json.loads(out)
+    except ValueError:
+        return out
+    ranged = [td for td in query.get("time_dimensions") or [] if td.get("dateRange")]
+    if not isinstance(parsed, dict) or parsed.get("row_count") != 0 or not ranged or not query.get("measures"):
+        return out
+    td = ranged[0]
+    span_q = {"measures": query["measures"][:1], "filters": query.get("filters") or [],
+              "time_dimensions": [{"dimension": td["dimension"], "granularity": "month"}]}
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            rows = await _load_rows(client, span_q)
+    except (httpx.HTTPError, CubeQueryError):
+        return out
+    months = sorted(str(r.get(f"{td['dimension']}.month") or "")[:7] for r in rows if r.get(f"{td['dimension']}.month"))
+    if months:
+        parsed["note"] = (f"No rows for {td['dateRange']}. This data's {td['dimension'].split('.', 1)[-1]} runs "
+                          f"from {months[0]} to {months[-1]}. Relative ranges count back from today "
+                          f"({date.today().isoformat()}). Tell the user, and offer the latest period with data.")
+    return json.dumps(parsed, default=str)
+
+
 def guarded_query_cube(mcp_query_cube):
     """Wrap the MCP query_cube tool with the build_query provenance guard
     (graph/guard.py). Same name, args and description, so the UI and prompt are
@@ -1232,7 +1260,8 @@ def guarded_query_cube(mcp_query_cube):
         if problem:
             print(f"[guard] query_cube rejected: {problem[:120]}")
             return json.dumps({"error": problem, "guard": "build_query_required"})
-        return compact_result(args, _tool_output_text(await mcp_query_cube.ainvoke(args)))
+        out = compact_result(args, _tool_output_text(await mcp_query_cube.ainvoke(args)))
+        return await _with_data_span(args, out)
 
     query_cube.description = (
         (mcp_query_cube.description or query_cube.description)

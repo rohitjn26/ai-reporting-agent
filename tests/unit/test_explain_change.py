@@ -48,8 +48,8 @@ async def _call(history, args=ARGS):
     return json.loads(out["messages"][-1].content)
 
 
-def _history(*builds):
-    return [HumanMessage(content="why is revenue down last month?"),
+def _history(*builds, ask="why is revenue down last month?"):
+    return [HumanMessage(content=ask),
             *(ToolMessage(content=json.dumps(b), name="build_query", tool_call_id=f"b{i}")
               for i, b in enumerate(builds))]
 
@@ -66,7 +66,8 @@ async def test_explains_the_drop_against_the_previous_month(monkeypatch):
     top = out["drivers"][0]
     assert top["dimension"] == "sales.region"
     assert top["members"][0] == {"value": "West", "before": 300, "after": 210, "change": -90,
-                                 "share_of_change": 0.9}
+                                 "after_vs_before": 0.7, "share_of_change": 0.9}
+    assert out["after_vs_before"] == 0.9
     assert out["inside_top"]["segment"] == {"sales.region": "West"}
     assert out["chart_query"]["dimensions"] == ["sales.region"]
     assert "note" not in out
@@ -96,7 +97,8 @@ async def test_a_compare_period_with_the_same_weekdays_is_used_as_asked(monkeypa
 
 async def test_the_users_compare_period_is_kept_even_with_other_weekdays(monkeypatch):
     _patch_cube(monkeypatch)
-    out = await _call(_history(BUILT), {**ARGS, "compare_period": ["2026-02-01", "2026-02-28"]})
+    out = await _call(_history(BUILT, ask="why is revenue down vs February?"),
+                      {**ARGS, "compare_period": ["2026-02-01", "2026-02-28"]})
     assert out["compare_period"] == ["2026-02-01", "2026-02-28"] and "compare_adjusted" not in out
     assert out["compare_basis"] == "the period you asked for"
     assert "31 vs 28 days" in out["length_note"]
@@ -104,7 +106,8 @@ async def test_the_users_compare_period_is_kept_even_with_other_weekdays(monkeyp
 
 async def test_an_overlapping_compare_period_falls_back_to_the_default(monkeypatch):
     _patch_cube(monkeypatch)
-    out = await _call(_history(BUILT), {**ARGS, "compare_period": ["2026-03-15", "2026-04-15"]})
+    out = await _call(_history(BUILT, ask="revenue compared to mid-March"),
+                      {**ARGS, "compare_period": ["2026-03-15", "2026-04-15"]})
     assert out["compare_period"] == ["2026-01-25", "2026-02-24"]
     assert out["compare_adjusted"]["asked"] == ["2026-03-15", "2026-04-15"]
 
@@ -118,3 +121,27 @@ async def test_no_driver_is_said_plainly_not_left_for_the_model_to_fill(monkeypa
     assert nd["dimensions_checked"] >= 2 and "sales.region" not in nd["examples"]
     assert "region" in nd["examples"]
     assert "Do NOT" in nd["instruction"]
+
+
+
+async def test_a_comparison_the_user_did_not_ask_for_is_ignored(monkeypatch):
+    _patch_cube(monkeypatch)
+    out = await _call(_history(BUILT), {**ARGS, "compare_period": ["2026-02-01", "2026-02-28"]})
+    assert out["compare_period"] == ["2026-01-25", "2026-02-24"]        # the default window
+    assert "didn't name a comparison" in out["compare_note"]
+
+
+async def test_a_period_written_as_text_is_sent_back(monkeypatch):
+    cube = _patch_cube(monkeypatch)
+    out = await _call(_history(BUILT), {**ARGS, "period": "November 2024 to December 2024"})
+    assert "explicit dates" in out["error"] and cube.queries == []
+
+
+async def test_an_empty_period_says_where_the_data_is(monkeypatch):
+    _patch_cube(monkeypatch)
+
+    async def span(measure, td, filters):
+        return ("2026-02", "2026-03")
+    monkeypatch.setattr(agent, "_data_span", span)
+    out = await _call(_history(BUILT), {**ARGS, "period": ["2025-01-01", "2025-01-31"]})
+    assert "No data between" in out["error"] and "2026-02 to 2026-03" in out["error"]

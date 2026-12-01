@@ -115,6 +115,8 @@ Always call create_chart at the end — the user expects a visual result.
 query_cube shows you every row only for small results; for big ones you see a preview
 and row_count. Never summarise, bucket or total rows you cannot see — if the user needs
 a rollup, call build_query again for an aggregated query.
+Quote percentages, ratios ("after_vs_before": 2.72 = 2.7x) and shares from tool results;
+never compute your own.
 Describe exactly what the result and chart contain — when describing a series, take its
 lowest and highest values from the rows themselves (e.g. "$3.1M-$10.8M, peaking in Nov"). If they cover more than the user
 asked (all years when they asked for the last 2), don't describe the subset as if the
@@ -731,6 +733,35 @@ def _round(x: float) -> float:
     return round(x, 2) if isinstance(x, float) else x
 
 
+_COMPARE_WORDS = re.compile(r"\b(?:vs\.?|versus|compar\w*|than|against|relative\s+to)\b"
+                            r"|\bfrom\b.+\bto\b", re.I)
+
+
+def _latest_user_text(messages: list) -> str:
+    for m in reversed(messages or []):
+        if isinstance(m, HumanMessage) and isinstance(m.content, str) and not _is_summary(m):
+            return m.content
+    return ""
+
+
+def _asks_to_compare(text: str) -> bool:
+    """The user named a comparison ("vs last year", "compared to Q2", "from Sep to Oct")."""
+    return bool(_COMPARE_WORDS.search(text or ""))
+
+
+async def _empty_period_note(measure: str, time_dimension: str, filters: list, empty: list) -> str:
+    """What to tell the user when a period has no data: where the data actually is."""
+    span = await _data_span(measure, time_dimension, filters)
+    where = f" This data runs from {span[0]} to {span[1]}." if span else ""
+    return (f"No data between {empty[0]} and {empty[1]}, so there is nothing to compare.{where} "
+            f"Relative periods count back from today ({date.today().isoformat()}). Tell the user "
+            "and offer a period that has data, as explicit dates.")
+
+
+def _ratio(after, before):
+    return round(after / before, 2) if before else None
+
+
 def _drivers(report: drill.ChangeReport, dims: int, members: int) -> list[dict]:
     """The top of a ChangeReport, small enough to hand the model."""
     out = []
@@ -739,7 +770,7 @@ def _drivers(report: drill.ChangeReport, dims: int, members: int) -> list[dict]:
             "dimension": r.candidate.member,
             "score": _round(r.score),
             "members": [{"value": m.value, "before": _round(m.base), "after": _round(m.current),
-                         "change": _round(m.delta),
+                         "change": _round(m.delta), "after_vs_before": _ratio(m.current, m.base),
                          "share_of_change": None if m.contribution is None else _round(m.contribution)}
                         for m in r.members[:members]],
         })
@@ -790,6 +821,13 @@ async def explain_change(
     problem = guard.check_provenance(scope, state.get("messages", []))
     if problem:
         return json.dumps({"error": problem, "guard": "build_query_required"})
+    for name, dr in (("period", period), ("compare_period", compare_period)):
+        if (why := qb.bad_date_range(dr)):
+            return json.dumps({"error": f"{name}: {why}"})
+    # the model sometimes invents a comparison window; use one only if the user asked for it
+    compare_note = None
+    if compare_period is not None and not _asks_to_compare(_latest_user_text(state.get("messages", []))):
+        compare_period, compare_note = None, "the question didn't name a comparison, so the default window was used"
     try:
         metadata, _ = await _fetch_cube_metadata()
     except (httpx.HTTPStatusError, httpx.TransportError) as e:
@@ -819,12 +857,19 @@ async def explain_change(
                     scope, view_meta, run, a_scope=drill._with_range(scope, time_dimension, previous),
                     b_scope=drill._with_range(scope, time_dimension, current),
                     distances=distances, stats=col_stats)
+                if not gap.rows_a or not gap.rows_b:
+                    return json.dumps({"error": await _empty_period_note(
+                        measure, time_dimension, filters, previous if not gap.rows_a else current)})
                 return json.dumps({"period": current, "compare_period": previous,
-                                   "compare_basis": basis, **_gap_out(gap, "before", "after"),
+                                   "compare_basis": basis, "compare_note": compare_note,
+                                   **_gap_out(gap, "before", "after"),
                                    "instruction": _DATA_ONLY},
                                   default=str)
             report, inside = await _change_on_cells(run, view_meta, col_stats, measure, time_dimension,
                                                     filters, current, previous)
+            if not report.base or not report.current:   # nothing to explain: say where the data is
+                return json.dumps({"error": await _empty_period_note(
+                    measure, time_dimension, filters, previous if not report.base else current)})
             top = report.rankings[0] if report.rankings else None
         except drill.NotAdditive as e:
             return json.dumps({"error": str(e), "instruction": (
@@ -839,6 +884,8 @@ async def explain_change(
         "before": _round(report.base), "after": _round(report.current),
         "change": _round(report.delta),
         "pct_change": _round(report.delta / report.base * 100) if report.base else None,
+        "after_vs_before": _ratio(report.current, report.base),
+        "compare_note": compare_note,
         "drivers": _drivers(report, 3, 5),
         "inside_top": inside,
         "skipped": report.skipped or None,
@@ -1286,6 +1333,19 @@ async def explain_average(
     return json.dumps(result, default=str)
 
 
+async def _data_span(measure: str, time_dimension: str, filters: list) -> tuple[str, str] | None:
+    """(first month, last month) with data for this measure, or None."""
+    q = {"measures": [measure], "filters": filters or [],
+         "time_dimensions": [{"dimension": time_dimension, "granularity": "month"}]}
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            rows = await _load_rows(client, q)
+    except (httpx.HTTPError, CubeQueryError):
+        return None
+    months = sorted(str(r.get(f"{time_dimension}.month"))[:7] for r in rows if r.get(f"{time_dimension}.month"))
+    return (months[0], months[-1]) if months else None
+
+
 async def _with_data_span(query: dict, out: str) -> str:
     """An empty result for a date range gets the months the data actually covers, so the
     agent can say "this data runs Jan 2019 - Dec 2025" instead of guessing — relative
@@ -1298,17 +1358,10 @@ async def _with_data_span(query: dict, out: str) -> str:
     if not isinstance(parsed, dict) or parsed.get("row_count") != 0 or not ranged or not query.get("measures"):
         return out
     td = ranged[0]
-    span_q = {"measures": query["measures"][:1], "filters": query.get("filters") or [],
-              "time_dimensions": [{"dimension": td["dimension"], "granularity": "month"}]}
-    try:
-        async with httpx.AsyncClient(timeout=60) as client:
-            rows = await _load_rows(client, span_q)
-    except (httpx.HTTPError, CubeQueryError):
-        return out
-    months = sorted(str(r.get(f"{td['dimension']}.month") or "")[:7] for r in rows if r.get(f"{td['dimension']}.month"))
-    if months:
+    span = await _data_span(query["measures"][0], td["dimension"], query.get("filters") or [])
+    if span:
         parsed["note"] = (f"No rows for {td['dateRange']}. This data's {td['dimension'].split('.', 1)[-1]} runs "
-                          f"from {months[0]} to {months[-1]}. Relative ranges count back from today "
+                          f"from {span[0]} to {span[1]}. Relative ranges count back from today "
                           f"({date.today().isoformat()}). Tell the user, and offer the latest period with data.")
     return json.dumps(parsed, default=str)
 

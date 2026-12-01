@@ -137,9 +137,10 @@ Rules:
 - Measures come from Measures; grouping/axis fields come from Dimensions.
 - For trends over time, use time_dimensions with a granularity (day/week/month/quarter/year).
 - A time window in the request ("last 2 years", "in 2024", "since March", "Q3 2025") goes in
-  that time dimension's `dateRange`: a relative string Cube understands ("last 2 years",
-  "last 6 months", "this year") or [from, to] dates. Never put dates or time windows in
-  `filters`.
+  that time dimension's `dateRange`: relative text only in the forms "last N days/weeks/
+  months/quarters/years", "this/last month", "today"; anything named ("Nov 2024",
+  "Q3 2025", "2024 to 2025") as explicit [from, to] dates, e.g. ["2024-11-01", "2024-12-31"].
+  Never put dates or time windows in `filters`.
 - For "top N" / "highest" / "lowest", set order (member -> asc|desc) AND limit.
 - Read each field's description — it lists synonyms (e.g. revenue = sales = earnings).
 - Do NOT invent fields, filters, or metrics that weren't asked for.
@@ -247,6 +248,30 @@ _ALL_TIME = re.compile(r"\b(?:all|entire|whole|full)\s+(?:the\s+)?(?:data|time|h
                        r"|\ball\s+available\b|\bno\s+date\s+(?:range|restriction|filter)\b", re.I)
 
 
+# Relative text Cube resolves the way people mean it (checked against Cube): anything
+# else — "November 2024 to December 2024" became Nov 1 - Dec 1 — must be explicit dates.
+_CUBE_RELATIVE = re.compile(
+    r"^\s*(?:today|yesterday|(?:this|last|next)\s+(?:week|month|quarter|year)"
+    r"|(?:last|next)\s+\d+\s+(?:day|week|month|quarter|year)s?)\s*$", re.I)
+_ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def bad_date_range(date_range) -> str | None:
+    """Why a dateRange can't be trusted, or None. Allowed: two ISO dates, or relative text
+    Cube reads reliably ("last 2 years", "this month", "today")."""
+    if date_range is None:
+        return None
+    if isinstance(date_range, (list, tuple)):
+        if len(date_range) == 2 and all(isinstance(d, str) and _ISO_DAY.match(d) for d in date_range):
+            return None
+        return f"dateRange {list(date_range)!r}: give two ISO dates [from, to]"
+    if isinstance(date_range, str) and _CUBE_RELATIVE.match(date_range):
+        return None
+    return (f"dateRange {date_range!r} may be misread — write named periods as explicit dates, "
+            "e.g. [\"2024-11-01\", \"2024-12-31\"]; use text only for 'last N days/months/years', "
+            "'this/last month', 'today'")
+
+
 def period_problem(request: str, query: dict, context: str | None = None) -> str | None:
     """The request (or a relative window the agent carried over in `context`) names a time
     window but the query has no dateRange: a problem to repair (the model otherwise returns
@@ -285,6 +310,10 @@ def validate_query(query: dict, metadata: list[dict]) -> list[str]:
         mem = f.get("member")
         if mem and mem not in known:
             problems.append(f"filter references unknown member '{mem}'")
+
+    for td in query.get("time_dimensions", []):
+        if (why := bad_date_range(td.get("dateRange"))):
+            problems.append(why)
 
     # time windows belong in time_dimensions[].dateRange; a time filter is how the model
     # ends up writing "{'operator': 'inDateRange', ...}" as a text value

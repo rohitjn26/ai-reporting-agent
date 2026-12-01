@@ -56,6 +56,13 @@ _agent = None
 SYSTEM_PROMPT = """\
 You are a data reporting agent.
 
+HARD RULE — report only what the data returned. The data says WHAT and WHERE (which
+segment, how much, when); it never says WHY. Don't add reasons that no query returned —
+not as fact, not as "likely", "probably", "could be due to" or "this suggests". No
+weather, holidays, shipping speed, weight, quality, customer behaviour or market trends
+unless a query result contains them. If the user asks why, give the breakdown the data
+shows and say the data can't show causes; offer a further breakdown instead.
+
 HARD RULE — every data question goes through build_query:
 - For ANY request that needs data (a chart, a table, a number, "which X has the most Y",
   a follow-up like "now by month"), your FIRST tool call is build_query. No exceptions.
@@ -109,8 +116,7 @@ lowest and highest values from the rows themselves (e.g. "$3.1M-$10.8M, peaking 
 asked (all years when they asked for the last 2), don't describe the subset as if the
 chart showed it — call build_query again with the right range and chart that. Keep what
 the data shows apart from outside explanations: "orders double in Nov-Dec while freight
-per order stays flat" is data; "holiday shopping" is a guess — label it as one, or leave
-it out.
+per order stays flat" is data; "holiday shopping" is a guess — leave it out.
 
 Sometimes the existing measures and dimensions alone cannot produce what the user
 asked for, so you derive the result yourself — by writing new SQL, bucketing values
@@ -810,7 +816,8 @@ async def explain_change(
                     b_scope=drill._with_range(scope, time_dimension, current),
                     distances=distances, stats=col_stats)
                 return json.dumps({"period": current, "compare_period": previous,
-                                   "compare_basis": basis, **_gap_out(gap, "before", "after")},
+                                   "compare_basis": basis, **_gap_out(gap, "before", "after"),
+                                   "instruction": _DATA_ONLY},
                                   default=str)
             report, inside = await _change_on_cells(run, view_meta, col_stats, measure, time_dimension,
                                                     filters, current, previous)
@@ -859,7 +866,13 @@ async def explain_change(
         out["chart_query"] = {"measures": [measure], "dimensions": [top.candidate.member],
                               "filters": filters, "order": {measure: "desc"},
                               "time_dimensions": [{"dimension": time_dimension, "dateRange": current}]}
+    out["instruction"] = _DATA_ONLY
     return json.dumps({k: v for k, v in out.items() if v not in (None, [])}, default=str)
+
+
+_DATA_ONLY = ("Report only these numbers: which segments changed or differ, by how much, and "
+              "their share. Don't add reasons the data doesn't contain (no 'likely due to', "
+              "'could be', 'suggests'); the data shows where, not why.")
 
 
 def _r3(x):
@@ -1263,7 +1276,10 @@ async def explain_average(
             out["why_per"] = why_per
         return out
 
-    return json.dumps(await _on_engine(measure, work), default=str)
+    result = await _on_engine(measure, work)
+    if "error" not in result:
+        result["instruction"] = _DATA_ONLY
+    return json.dumps(result, default=str)
 
 
 async def _with_data_span(query: dict, out: str) -> str:

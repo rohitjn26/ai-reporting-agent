@@ -148,6 +148,7 @@ async def test_tree_per_review_splits_on_delay_and_leaves_out_fan_out_dimensions
     assert late == pytest.approx(2.5, abs=0.1) and on_time == pytest.approx(4.5, abs=0.1)
     assert "v.category" in out["left_out"] and "more than once" in out["left_out"]["v.category"]
     assert out["chart_query"] == {"measures": ["v.avg_score"], "filters": [], "dimensions": ["v.delay"]}
+    assert "where, not why" in out["instruction"]
 
 
 async def test_comparing_a_fan_out_dimension_runs_per_item_and_finds_the_make_up():

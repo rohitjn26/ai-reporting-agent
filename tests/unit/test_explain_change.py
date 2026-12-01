@@ -70,6 +70,7 @@ async def test_explains_the_drop_against_the_previous_month(monkeypatch):
     assert out["inside_top"]["segment"] == {"sales.region": "West"}
     assert out["chart_query"]["dimensions"] == ["sales.region"]
     assert "note" not in out
+    assert "where, not why" in out["instruction"]       # no invented reasons in the answer
 
 
 async def test_needs_build_query_first(monkeypatch):

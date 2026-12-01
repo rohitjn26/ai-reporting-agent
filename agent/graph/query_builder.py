@@ -228,17 +228,21 @@ def _flat_filters(filters: list) -> list[dict]:
 
 # A request that names a time window: last/past/next N units, this/previous unit, a year,
 # a quarter, since/between/from ... a date, year-to-date and friends.
+_NUMBER = (r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+           r"eighteen|twenty|thirty|few|several|couple\s+of)")
 _PERIOD = re.compile(
-    r"\b(?:last|past|previous|next|this|current)\s+(?:\d+\s+)?(?:day|week|month|quarter|year)s?\b"
+    r"\b(?:last|past|previous|next|this|current)\s+(?:" + _NUMBER + r"\s+)?(?:day|week|month|quarter|year)s?\b"
+    r"|\b(?:recent|recently|lately)\b"
     r"|\b(?:19|20)\d{2}\b|\bq[1-4]\b|\b(?:ytd|mtd|qtd|year[- ]to[- ]date|today|yesterday)\b"
     r"|\b(?:since|between|from|until|before|after)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*",
     re.I)
 
 
-def period_problem(request: str, query: dict) -> str | None:
-    """The request names a time window but the query has no dateRange: a problem to repair
-    (the model otherwise returns every year and describes only the ones asked for)."""
-    m = _PERIOD.search(request or "")
+def period_problem(request: str, query: dict, context: str | None = None) -> str | None:
+    """The request (or the context the agent carried over from earlier turns) names a
+    time window but the query has no dateRange: a problem to repair (the model otherwise
+    returns every year and describes only the ones asked for)."""
+    m = _PERIOD.search(request or "") or _PERIOD.search(context or "")
     if not m or any(td.get("dateRange") for td in query.get("time_dimensions", [])):
         return None
     return (f"the request names a time window ('{m.group(0)}') but no time_dimensions entry has a "
@@ -454,7 +458,7 @@ def build_query(
     examples = _get_examples(examples_fn, request, view_meta)
 
     def check(q: dict) -> list[str]:
-        return validate_query(q, view_meta) + [p for p in [period_problem(request, q)] if p]
+        return validate_query(q, view_meta) + [p for p in [period_problem(request, q, context)] if p]
 
     result = _invoke(llm, request, schema_text, context, None, None, examples, config)
     query = result.to_query()

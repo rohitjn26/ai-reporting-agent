@@ -301,6 +301,8 @@ def test_router_is_told_which_view_the_conversation_uses():
 @pytest.mark.parametrize("request_text,named", [
     ("freight charges for last 2 years", True), ("revenue in 2024", True), ("orders this month", True),
     ("sales since March", True), ("Q3 revenue", True), ("revenue year to date", True),
+    ("revenue for the last two years", True), ("orders in the past few months", True),
+    ("recent orders by status", True), ("sales lately", True),
     ("revenue by country", False), ("top 10 customers", False), ("orders per day of week", False)])
 def test_a_named_time_window_needs_a_date_range(request_text, named):
     q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
@@ -326,3 +328,9 @@ def test_build_query_repairs_a_missing_date_range():
     q = qb.build_query("revenue for the last 2 years", META, llm=llm)
     assert llm.calls == 2 and q["time_dimensions"][0]["dateRange"] == "last 2 years"
     assert "_validation_problems" not in q
+
+
+def test_a_window_carried_over_in_context_counts_too():
+    q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
+    assert qb.period_problem("freight by month", q) is None
+    assert qb.period_problem("freight by month", q, context="user asked for the last 2 years") is not None

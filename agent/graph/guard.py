@@ -99,9 +99,17 @@ def check_provenance(query: dict, messages: list) -> str | None:
     for b in usable:
         if wanted <= query_members(b):
             if b.get("_validation_problems"):
-                return ("Rejected: build_query could not map this request to existing fields "
-                        f"({'; '.join(b['_validation_problems'])}). Do not run it — tell the "
-                        "user what's missing and offer to add it.")
+                probs = b["_validation_problems"]
+                # a field that doesn't exist: the user may want it added; anything else
+                # (a missing time window, a time filter, two views) build_query can fix
+                if any(p.startswith("no field in the schema") or " is not a " in p or "unknown member" in p
+                       for p in probs):
+                    return ("Rejected: build_query could not map this request to existing fields "
+                            f"({'; '.join(probs)}). Do not run it — tell the user what's missing "
+                            "and offer to add it.")
+                return ("Rejected: build_query reported a problem with this query "
+                        f"({'; '.join(probs)}). Call build_query again with the request or context "
+                        "changed to fix it (e.g. add the time window, or say 'all data').")
             return None
 
     if builds and not usable:
@@ -110,6 +118,9 @@ def check_provenance(query: dict, messages: list) -> str | None:
 
     chosen = set().union(*(query_members(b) for b in usable))
     extra = sorted(wanted - chosen)
+    if not extra:   # every field was built, just never all in one query
+        return ("Rejected: no single build_query result has all of these fields together. Call "
+                "build_query again for exactly this query, then pass its fields unchanged.")
     return ("Rejected: these fields did not come from build_query: " + ", ".join(extra) +
             ". Call build_query again (put the change you want, or the Cube error you are "
             "fixing, in `context`), then pass its fields to query_cube unchanged.")

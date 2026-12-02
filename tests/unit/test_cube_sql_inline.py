@@ -47,3 +47,9 @@ async def test_load_retries_while_cube_says_continue_wait(cube_server_mod, monke
     monkeypatch.setattr(cube_server_mod, "_cube_post", fake_post)
     monkeypatch.setattr(cube_server_mod.asyncio, "sleep", no_sleep)
     assert (await cube_server_mod._cube_load({}))["data"] == [{"x": 1}]
+
+
+def test_dollar_signs_inside_quoted_labels_are_left_alone(cube_server_mod):
+    sql = "CASE WHEN v < $1 THEN '1: under $250' ELSE '$2,500+' END"
+    assert cube_server_mod._inline_sql_params(sql, [250, "x"]) == \
+        "CASE WHEN v < 250 THEN '1: under $250' ELSE '$2,500+' END"

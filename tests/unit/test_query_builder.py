@@ -1,4 +1,6 @@
 """Offline tests for the build_query component (no network — fake LLM)."""
+import pytest
+
 from graph import query_builder as qb
 
 
@@ -256,3 +258,101 @@ def test_view_catalog_prefers_cubes_carried_in_view_meta():
                                 "description": "People enrolled."}]},
             "dimensions": [{"name": "study.x", "aliasMember": "participant.x"}]}
     assert "  - participant (Participants): People enrolled." in qb.render_view_catalog([view])
+
+
+def test_filters_in_any_shape_come_out_in_cubes_shape():
+    assert qb.normalize_filters([
+        {"orders.country": "DE"},                                            # shorthand
+        {"orders.status": ["paid", "sent"]},
+        {"dimension": "orders.city", "values": "Berlin"},                   # old spelling
+        {"member": "orders.total", "operator": "gt", "values": [100]},
+        {"or": [{"orders.country": "FR"}, {"member": "orders.country", "operator": "notSet"}]},
+        "junk", {}]) == [
+        {"member": "orders.country", "operator": "equals", "values": ["DE"]},
+        {"member": "orders.status", "operator": "equals", "values": ["paid", "sent"]},
+        {"member": "orders.city", "values": ["Berlin"], "operator": "equals"},
+        {"member": "orders.total", "operator": "gt", "values": ["100"]},
+        {"or": [{"member": "orders.country", "operator": "equals", "values": ["FR"]},
+                {"member": "orders.country", "operator": "notSet"}]}]
+
+
+def test_build_query_returns_normalised_filters():
+    llm = FakeLLM(qb.CubeQuery(measures=["orders.total_revenue"], filters=[{"orders.country": "DE"}]))
+    q = qb.build_query("revenue in Germany", META, llm=llm)
+    assert q["filters"] == [{"member": "orders.country", "operator": "equals", "values": ["DE"]}]
+
+
+def test_router_is_told_which_view_the_conversation_uses():
+    seen = []
+
+    class Spy:
+        def invoke(self, msgs):
+            seen.extend(m[1] for m in msgs if isinstance(m[1], str))
+            return qb.ViewSelection(view="orders", reason="r")
+    qb.select_view("and by country?", MULTI, llm=Spy(), previous_view="orders")
+    assert any("has been using the view orders" in t for t in seen)
+    seen.clear()
+    qb.select_view("and by country?", MULTI, llm=Spy(), previous_view="gone_view")   # not in schema
+    assert not any("has been using" in t for t in seen)
+
+
+# ── time windows ──────────────────────────────────────────────────────────────
+
+@pytest.mark.parametrize("request_text,named", [
+    ("freight charges for last 2 years", True), ("revenue in 2024", True), ("orders this month", True),
+    ("sales since March", True), ("Q3 revenue", True), ("revenue year to date", True),
+    ("revenue for the last two years", True), ("orders in the past few months", True),
+    ("recent orders by status", True), ("sales lately", True),
+    ("revenue by country", False), ("top 10 customers", False), ("orders per day of week", False)])
+def test_a_named_time_window_needs_a_date_range(request_text, named):
+    q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
+    assert (qb.period_problem(request_text, q) is not None) == named
+    q["time_dimensions"][0]["dateRange"] = "last 2 years"
+    assert qb.period_problem(request_text, q) is None
+
+
+def test_a_filter_on_a_time_dimension_is_a_problem():
+    q = {"measures": ["orders.count"], "filters": [
+        {"member": "orders.created_at", "operator": "equals",
+         "values": ["{'operator': 'inDateRange', 'values': ['2023-11-01', '2025-12-31']}"]}]}
+    assert any("dateRange" in p for p in qb.validate_query(q, META))
+
+
+def test_build_query_repairs_a_missing_date_range():
+    llm = FakeLLM(
+        qb.CubeQuery(measures=["orders.total_revenue"],
+                     time_dimensions=[qb.TimeDimension(dimension="orders.created_at", granularity="year")]),
+        qb.CubeQuery(measures=["orders.total_revenue"],
+                     time_dimensions=[qb.TimeDimension(dimension="orders.created_at", granularity="year",
+                                                       dateRange="last 2 years")]))
+    q = qb.build_query("revenue for the last 2 years", META, llm=llm)
+    assert llm.calls == 2 and q["time_dimensions"][0]["dateRange"] == "last 2 years"
+    assert "_validation_problems" not in q
+
+
+def test_a_window_carried_over_in_context_counts_too():
+    q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
+    assert qb.period_problem("freight by month", q) is None
+    assert qb.period_problem("freight by month", q, context="user asked for the last 2 years") is not None
+
+
+def test_years_in_context_are_commentary_and_all_data_turns_the_check_off():
+    q = {"measures": ["orders.count"], "time_dimensions": [{"dimension": "orders.created_at", "granularity": "month"}]}
+    assert qb.period_problem("freight by month", q, context="Oct-Nov 2026 returned nothing") is None
+    assert qb.period_problem("freight by month for all data available", q) is None
+    assert qb.period_problem("show the whole history of 2024 freight", q) is None
+
+
+@pytest.mark.parametrize("date_range,ok", [
+    ("last 2 years", True), ("last 6 months", True), ("this year", True), ("today", True),
+    (["2024-11-01", "2024-12-31"], True),
+    ("November 2024 to December 2024", False), ("last two years", False), ("3 months ago", False),
+    ("2024", False), (["2024-11-01"], False)])
+def test_only_reliable_date_ranges_pass(date_range, ok):
+    assert (qb.bad_date_range(date_range) is None) == ok
+
+
+def test_a_named_period_written_as_text_is_a_problem():
+    q = {"measures": ["orders.count"], "time_dimensions": [
+        {"dimension": "orders.created_at", "dateRange": "November 2024 to December 2024"}]}
+    assert any("explicit dates" in p for p in qb.validate_query(q, META))

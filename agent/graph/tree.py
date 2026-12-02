@@ -32,15 +32,21 @@ Run = Callable[[dict], Awaitable[list[dict]]]
 
 # ── settings (env-overridable) ────────────────────────────────────────────────
 ALPHA = float(os.environ.get("TREE_ALPHA", "0.10"))            # split / merge significance
-MIN_EFFECT_RATING = float(os.environ.get("TREE_MIN_EFFECT", "0.05"))   # ★ for ratings
-MIN_EFFECT_SHARE = float(os.environ.get("TREE_MIN_EFFECT_SHARE", "0.02"))  # of the mean otherwise
+# smallest change in the average worth a split: this share of the value's standard
+# deviation (≈0.06★ on a 1-5 rating, ≈2 points on a 0/1 rate) — or, when the spread
+# is unknown, this share of the mean
+MIN_EFFECT_SD = float(os.environ.get("TREE_MIN_EFFECT_SD", "0.05"))
+MIN_EFFECT_SHARE = float(os.environ.get("TREE_MIN_EFFECT_SHARE", "0.02"))
 MIN_CHILD_SHARE = float(os.environ.get("TREE_MIN_CHILD_SHARE", "0.01"))
 MIN_CHILD_ROWS = int(os.environ.get("TREE_MIN_CHILD_ROWS", "500"))
 MAX_DEPTH = int(os.environ.get("TREE_MAX_DEPTH", "3"))
+MIN_BRANCH = int(os.environ.get("TREE_MIN_BRANCH", "30"))     # rows, on any data size
 MAX_CANDIDATES = 8
 CELL_LIMIT = 50_000            # Cube's default row cap; a full result means "too many cells"
 CELL_BUDGET = 5_000_000        # estimated combinations allowed: real ones are far fewer,
                                # and a full result just drops one dimension and retries
+SAMPLE_ABOVE = int(os.environ.get("TREE_SAMPLE_ABOVE", "2000000"))    # rows; sample past this
+SAMPLE_TARGET = int(os.environ.get("TREE_SAMPLE_TARGET", "1000000"))  # about this many rows
 RATING_MAX_VALUES = 11         # a value with ≤ this many distinct values is a rating scale
 BLANK = "(blank)"
 
@@ -162,9 +168,11 @@ class Stat:
 class Cells:
     dims: list[str]                 # the cell key's dimensions, in order
     rows: list[tuple[tuple, Stat]]  # (key values, stat)
-    rating: bool                    # values came as a distribution (variance known)
-    per: str                        # "review" (one row of the measure's cube) or "item"
+    rating: bool                    # the value's spread inside cells is known (a rating's
+                                    # distribution, or the avg's sum-of-squares companion)
+    per: str                        # what one counted row is: the grain cube's title ("Order Items")
     total: float                    # the weight's total, to check the cells add up
+    grain: str = ""                 # the cube whose rows are counted
     fetched_at: float = field(default_factory=time.time)
 
     def stat(self) -> Stat:
@@ -175,10 +183,11 @@ class Cells:
 
 
 def cells_from_rows(rows: list[dict], dims: list[str], weight: str, value: Optional[str],
-                    measure: str) -> list[tuple[tuple, Stat]]:
+                    measure: str, spread: Optional[tuple[str, str]] = None) -> list[tuple[tuple, Stat]]:
     """Fold Cube rows into cells. With `value` (a per-row dimension, e.g. the score)
-    each row is one value of a cell's distribution; without it, rows carry the cell's
-    average and its spread inside the cell is unknown."""
+    each row is one value of a cell's distribution. Otherwise rows carry the cell's
+    average, and with `spread` = (rows-with-a-value measure, sum-of-squares measure)
+    the spread inside the cell is known too; without it, it is unknown."""
     out: dict[tuple, Stat] = {}
     for r in rows:
         key = tuple(BLANK if r.get(d) is None else r.get(d) for d in dims)
@@ -191,8 +200,12 @@ def cells_from_rows(rows: list[dict], dims: list[str], weight: str, value: Optio
         else:
             if r.get(measure) is None:
                 continue
-            st = Stat(n, drill._num(r.get(measure)) * n, None)
-        out.setdefault(key, Stat(ss=0.0 if value else None)).add(st)
+            if spread:
+                n = drill._num(r.get(spread[0]))
+                st = Stat(n, drill._num(r.get(measure)) * n, drill._num(r.get(spread[1])))
+            else:
+                st = Stat(n, drill._num(r.get(measure)) * n, None)
+        out.setdefault(key, Stat(ss=0.0 if value or spread else None)).add(st)
     return list(out.items())
 
 
@@ -356,8 +369,13 @@ def _absorb_small(groups: list[tuple[list, Stat]], min_rows: float, ordered: boo
     return groups
 
 
-def min_effect(mean: float, rating: bool) -> float:
-    return MIN_EFFECT_RATING if rating else MIN_EFFECT_SHARE * abs(mean)
+def min_effect(stat: Stat) -> float:
+    """The smallest change in the average worth reporting, in the value's own units."""
+    if stat.ss is not None and stat.n:
+        sd = math.sqrt(max(0.0, stat.ss / stat.n - stat.mean ** 2))
+        if sd > 0:
+            return MIN_EFFECT_SD * sd
+    return MIN_EFFECT_SHARE * abs(stat.mean)
 
 
 @dataclass
@@ -369,14 +387,15 @@ class Split:
 
 
 def best_split(cells: list[tuple[tuple, Stat]], dims: list[str], usable: list[str],
-               ordered: set[str], rating: bool) -> Optional[Split]:
+               ordered: set[str], rating: bool, eff: float) -> Optional[Split]:
     """The most significant split of these cells that is real (p < ALPHA), big enough to
     care about (minimum effect) and has no tiny branch; None when nothing qualifies."""
     parent = Stat(ss=0.0 if rating else None)
     for _, st in cells:
         parent.add(st)
-    eff = min_effect(parent.mean, rating)
-    min_rows = max(MIN_CHILD_SHARE * parent.n, MIN_CHILD_ROWS)
+    # 500 rows per branch, or a tenth of the node on small data — never under MIN_BRANCH
+    # rows, where one or two odd rows would decide the split
+    min_rows = max(MIN_CHILD_SHARE * parent.n, min(MIN_CHILD_ROWS, 0.1 * parent.n), MIN_BRANCH)
     best = None
     for d in usable:
         i = dims.index(d)
@@ -425,6 +444,8 @@ def restating(cells: Cells, candidates: list[str]) -> dict[str, str]:
 
 def grow(cells: Cells, candidates: list[str], ordered: set[str], depth: int = MAX_DEPTH) -> Node:
     """The driver tree over `candidates` (a subset of cells.dims)."""
+    eff = min_effect(cells.stat())   # one threshold for the whole tree, from the root
+
     def build(rows, used: list[str], level: int) -> Node:
         st = Stat(ss=0.0 if cells.rating else None)
         for _, s in rows:
@@ -432,7 +453,8 @@ def grow(cells: Cells, candidates: list[str], ordered: set[str], depth: int = MA
         node = Node(st.n, st.mean)
         if level >= depth:
             return node
-        sp = best_split(rows, cells.dims, [c for c in candidates if c not in used], ordered, cells.rating)
+        sp = best_split(rows, cells.dims, [c for c in candidates if c not in used], ordered,
+                        cells.rating, eff)
         if sp is None:
             return node
         node.split, node.p = sp.dim, sp.p
@@ -512,6 +534,25 @@ def value_dimension(measure: str, view_meta: list[dict], configs: list[dict]) ->
         return None
     return next((d["name"] for d in drill._view_members(view_meta, view, "dimensions")
                  if d.get("aliasMember") == f"{cube}.{col}"), None)
+
+
+def sample_share(total_rows: float) -> int:
+    """Percent of rows to keep (1-100): all of them up to SAMPLE_ABOVE, else ≈SAMPLE_TARGET."""
+    if total_rows <= SAMPLE_ABOVE:
+        return 100
+    return max(1, min(100, math.ceil(100 * SAMPLE_TARGET / total_rows)))
+
+
+def cube_title(cube: str, view_meta: list[dict], configs: list[dict]) -> str:
+    """What one row of `cube` is called ("Order Items"): the view's carried cube titles,
+    then the config's title, then the name."""
+    for v in view_meta:
+        for c in ((v.get("meta") or {}).get("cubes") or []):
+            if c.get("name") == cube and c.get("title"):
+                return c["title"]
+    data = next(((c.get("data") or {}) for c in configs
+                 if ((c.get("data") or {}).get("name") or c.get("name")) == cube), {})
+    return data.get("title") or cube
 
 
 def count_measure(view: str, cube: str, view_meta: list[dict]) -> Optional[str]:

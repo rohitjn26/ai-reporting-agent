@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from functools import lru_cache
 from typing import Any, Callable, Optional
 
@@ -43,6 +44,36 @@ class TimeDimension(BaseModel):
     dimension: str
     granularity: Optional[str] = None          # day|week|month|quarter|year
     dateRange: Optional[Any] = None            # e.g. "last 30 days" or [from, to]
+
+
+def normalize_filters(filters: list) -> list:
+    """Cube's filter shape, whatever the model wrote: {"view.member": "value"} or
+    {"dimension": ...} become {"member", "operator": "equals", "values": [...]};
+    and/or groups are normalised inside. Anything unrecognisable is dropped."""
+    out = []
+    for f in filters or []:
+        if not isinstance(f, dict):
+            continue
+        for group in ("and", "or"):
+            if isinstance(f.get(group), list):
+                out.append({group: normalize_filters(f[group])})
+                break
+        else:
+            if f.get("member") or f.get("dimension"):
+                g = {**f, "member": f.get("member") or f.get("dimension")}
+                g.pop("dimension", None)
+                g.setdefault("operator", "equals")
+                if "values" in g and not isinstance(g["values"], list):
+                    g["values"] = [g["values"]]
+                if "values" in g:
+                    g["values"] = [str(v) for v in g["values"]]
+                out.append(g)
+            elif len(f) == 1:   # shorthand {"view.member": value}
+                (member, value), = f.items()
+                if isinstance(member, str) and "." in member:
+                    vals = value if isinstance(value, list) else [value]
+                    out.append({"member": member, "operator": "equals", "values": [str(v) for v in vals]})
+    return out
 
 
 class CubeQuery(BaseModel):
@@ -69,7 +100,7 @@ class CubeQuery(BaseModel):
         if self.dimensions:
             q["dimensions"] = self.dimensions
         if self.filters:
-            q["filters"] = self.filters
+            q["filters"] = normalize_filters(self.filters)
         if self.time_dimensions:
             q["time_dimensions"] = [t.model_dump(exclude_none=True) for t in self.time_dimensions]
         if self.order:
@@ -105,6 +136,11 @@ Rules:
 - Member names are fully qualified: "cube.member". Use ONLY members that appear in the schema.
 - Measures come from Measures; grouping/axis fields come from Dimensions.
 - For trends over time, use time_dimensions with a granularity (day/week/month/quarter/year).
+- A time window in the request ("last 2 years", "in 2024", "since March", "Q3 2025") goes in
+  that time dimension's `dateRange`: relative text only in the forms "last N days/weeks/
+  months/quarters/years", "this/last month", "today"; anything named ("Nov 2024",
+  "Q3 2025", "2024 to 2025") as explicit [from, to] dates, e.g. ["2024-11-01", "2024-12-31"].
+  Never put dates or time windows in `filters`.
 - For "top N" / "highest" / "lowest", set order (member -> asc|desc) AND limit.
 - Read each field's description — it lists synonyms (e.g. revenue = sales = earnings).
 - Do NOT invent fields, filters, or metrics that weren't asked for.
@@ -131,6 +167,8 @@ def render_schema(metadata: list[dict]) -> str:
                 continue
             lines.append(f"  {kind.capitalize()}:")
             for m in members:
+                if m["name"].endswith(("sample_bucket", "_nvals", "_sumsq")):   # internal, not business fields
+                    continue
                 title = m.get("shortTitle") or m.get("title") or ""
                 desc = f" — {m['description']}" if m.get("description") else ""
                 lines.append(f"    {m['name']}  ({m['type']}) {title}{desc}")
@@ -189,6 +227,64 @@ def _flat_filters(filters: list) -> list[dict]:
     return out
 
 
+# A request that names a time window: last/past/next N units, this/previous unit, a year,
+# a quarter, since/between/from ... a date, year-to-date and friends.
+_NUMBER = (r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+           r"eighteen|twenty|thirty|few|several|couple\s+of)")
+_PERIOD = re.compile(
+    r"\b(?:last|past|previous|next|this|current)\s+(?:" + _NUMBER + r"\s+)?(?:day|week|month|quarter|year)s?\b"
+    r"|\b(?:recent|recently|lately)\b"
+    r"|\b(?:19|20)\d{2}\b|\bq[1-4]\b|\b(?:ytd|mtd|qtd|year[- ]to[- ]date|today|yesterday)\b"
+    r"|\b(?:since|between|from|until|before|after)\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)\w*",
+    re.I)
+
+
+# Relative windows only — a year in `context` is usually the agent's own commentary
+# ("Oct-Nov 2026 returned nothing"), not a window to apply.
+_RELATIVE = re.compile(
+    r"\b(?:last|past|previous|next|this|current)\s+(?:" + _NUMBER + r"\s+)?(?:day|week|month|quarter|year)s?\b"
+    r"|\b(?:recent|recently|lately|ytd|mtd|qtd|year[- ]to[- ]date)\b", re.I)
+_ALL_TIME = re.compile(r"\b(?:all|entire|whole|full)\s+(?:the\s+)?(?:data|time|history|period|range)\b"
+                       r"|\ball\s+available\b|\bno\s+date\s+(?:range|restriction|filter)\b", re.I)
+
+
+# Relative text Cube resolves the way people mean it (checked against Cube): anything
+# else — "November 2024 to December 2024" became Nov 1 - Dec 1 — must be explicit dates.
+_CUBE_RELATIVE = re.compile(
+    r"^\s*(?:today|yesterday|(?:this|last|next)\s+(?:week|month|quarter|year)"
+    r"|(?:last|next)\s+\d+\s+(?:day|week|month|quarter|year)s?)\s*$", re.I)
+_ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+def bad_date_range(date_range) -> str | None:
+    """Why a dateRange can't be trusted, or None. Allowed: two ISO dates, or relative text
+    Cube reads reliably ("last 2 years", "this month", "today")."""
+    if date_range is None:
+        return None
+    if isinstance(date_range, (list, tuple)):
+        if len(date_range) == 2 and all(isinstance(d, str) and _ISO_DAY.match(d) for d in date_range):
+            return None
+        return f"dateRange {list(date_range)!r}: give two ISO dates [from, to]"
+    if isinstance(date_range, str) and _CUBE_RELATIVE.match(date_range):
+        return None
+    return (f"dateRange {date_range!r} may be misread — write named periods as explicit dates, "
+            "e.g. [\"2024-11-01\", \"2024-12-31\"]; use text only for 'last N days/months/years', "
+            "'this/last month', 'today'")
+
+
+def period_problem(request: str, query: dict, context: str | None = None) -> str | None:
+    """The request (or a relative window the agent carried over in `context`) names a time
+    window but the query has no dateRange: a problem to repair (the model otherwise returns
+    every year and describes only the ones asked for). "All data" turns it off."""
+    if _ALL_TIME.search(request or ""):
+        return None
+    m = _PERIOD.search(request or "") or _RELATIVE.search(context or "")
+    if not m or any(td.get("dateRange") for td in query.get("time_dimensions", [])):
+        return None
+    return (f"the request names a time window ('{m.group(0)}') but no time_dimensions entry has a "
+            "dateRange — add one, e.g. \"last 2 years\" or [\"2024-01-01\", \"2025-12-31\"]")
+
+
 def validate_query(query: dict, metadata: list[dict]) -> list[str]:
     """Return human-readable problems; empty list means the query is well-formed
     against the live schema. This is the runtime twin of the eval invariant."""
@@ -214,6 +310,18 @@ def validate_query(query: dict, metadata: list[dict]) -> list[str]:
         mem = f.get("member")
         if mem and mem not in known:
             problems.append(f"filter references unknown member '{mem}'")
+
+    for td in query.get("time_dimensions", []):
+        if (why := bad_date_range(td.get("dateRange"))):
+            problems.append(why)
+
+    # time windows belong in time_dimensions[].dateRange; a time filter is how the model
+    # ends up writing "{'operator': 'inDateRange', ...}" as a text value
+    time_dims = {m["name"] for c in metadata for m in c.get("dimensions", []) if m.get("type") == "time"}
+    for f in _flat_filters(query.get("filters", [])):
+        if f.get("member") in time_dims:
+            problems.append(f"filter on time dimension '{f['member']}' — put the time window in "
+                            "time_dimensions[].dateRange instead, and remove this filter")
 
     # containment: a query must never span two views — Cube can't join across them.
     referenced = set(query.get("measures", [])) | set(query.get("dimensions", []))
@@ -270,13 +378,18 @@ def select_view(
     llm=None,
     cubes: list[dict] | None = None,
     config=None,
+    previous_view: str | None = None,
 ) -> ViewSelection:
     """Route a request to exactly one view. Returns ViewSelection(view=None) when
-    the request would need to span views (Cube can't answer that in one query)."""
+    the request would need to span views (Cube can't answer that in one query).
+    `previous_view`: the view the conversation has been using — kept for follow-ups."""
     llm = llm or _default_view_llm(model or os.environ.get("VIEW_SELECTOR_MODEL", "claude-haiku-4-5-20251001"))
     msgs = [("system", _SELECT_SYSTEM), ("human", _cached(f"Views:\n{render_view_catalog(metadata, cubes)}"))]
     if context:
         msgs.append(("human", f"Recent conversation (for follow-ups):\n{context}"))
+    if previous_view and any(c.get("name") == previous_view for c in metadata):
+        msgs.append(("human", f"This conversation has been using the view {previous_view}. Keep "
+                              "using it unless the request clearly needs data only another view has."))
     msgs.append(("human", f"Request: {request}"))
     return _call(llm, msgs, config)
 
@@ -290,6 +403,7 @@ def _resolve_view(
     view_llm,
     cubes: list[dict] | None = None,
     config=None,
+    previous_view: str | None = None,
 ) -> tuple[list[dict] | None, str | None, str]:
     """Pick the single view this request lives in -> (view_metadata, error, reason).
     With 0–1 views there's nothing to route. `error` is set (and metadata None)
@@ -298,7 +412,7 @@ def _resolve_view(
     if len(metadata) <= 1:
         return metadata, None, "the only view available"
     sel = select_view(request, metadata, context=context, model=model, llm=view_llm, cubes=cubes,
-                      config=config)
+                      config=config, previous_view=previous_view)
     if not sel.view:
         return None, sel.reason or "request spans multiple views and can't be answered in one query", ""
     view_meta = [c for c in metadata if c.get("name") == sel.view]
@@ -362,6 +476,7 @@ def build_query(
     cubes: list[dict] | None = None,
     examples_fn: Callable[[str, list[dict]], list[dict]] | None = None,
     config=None,
+    previous_view: str | None = None,
 ) -> dict:
     """NL → validated Cube query dict. Routes to a single view first (a query can
     never span views), builds against only that view's slice, then repairs static
@@ -374,7 +489,7 @@ def build_query(
     forwarded to every LLM call."""
     view_meta, view_error, view_reason = _resolve_view(request, metadata, context=context,
                                                        model=model, view_llm=view_llm, cubes=cubes,
-                                                       config=config)
+                                                       config=config, previous_view=previous_view)
     if view_error:
         return {"_view_error": view_error}
 
@@ -382,16 +497,19 @@ def build_query(
     schema_text = render_schema(view_meta)
     examples = _get_examples(examples_fn, request, view_meta)
 
+    def check(q: dict) -> list[str]:
+        return validate_query(q, view_meta) + [p for p in [period_problem(request, q, context)] if p]
+
     result = _invoke(llm, request, schema_text, context, None, None, examples, config)
     query = result.to_query()
-    problems = validate_query(query, view_meta)
+    problems = check(query)
 
     repairs = 0
     # a repair can't conjure a member that doesn't exist, so don't retry when parts are missing
     while problems and repairs < max_repairs and not result.missing:
         result = _invoke(llm, request, schema_text, context, query, problems, examples, config)
         query = result.to_query()
-        problems = validate_query(query, view_meta)
+        problems = check(query)
         repairs += 1
 
     problems += [f"no field in the schema for: {m}" for m in result.missing]

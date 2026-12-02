@@ -471,3 +471,24 @@ def test_default_compare_matches_weekdays_for_short_periods_only():
     # 22 months: the equally long window just before, not an odd whole-week shift
     assert default_compare(["2020-01-01", "2021-10-31"]) == (
         ["2018-03-02", "2019-12-31"], "the 670 days just before")
+
+
+async def test_change_from_cells_matches_rank_change():
+    """One cells query per period gives the same ranking as one query per dimension."""
+    from graph.drill import change_from_cells
+    dims = ["sales.region", "sales.channel", "sales.is_gift"]
+    rows = fake_cube(FACTS)
+
+    async def cells(period):
+        got = await rows({"measures": ["sales.revenue"], "dimensions": dims,
+                          "time_dimensions": [{"dimension": "sales.created_at", "dateRange": period}]})
+        return {tuple(r[d] for d in dims): float(r["sales.revenue"]) for r in got}
+
+    flat = await rank_change(SCOPE, META, fake_cube(FACTS), time_dimension="sales.created_at",
+                             period=MAR, compare_period=FEB)
+    viac = change_from_cells("sales.revenue", dims, await cells(FEB), await cells(MAR), "sum")
+    assert (viac.base, viac.current, viac.delta) == (flat.base, flat.current, flat.delta)
+    top_flat, top_cells = flat.rankings[0], viac.rankings[0]
+    assert top_cells.candidate.member == top_flat.candidate.member == "sales.region"
+    assert top_cells.score == pytest.approx(top_flat.score)
+    assert [(m.value, m.delta) for m in top_cells.members] == [(m.value, m.delta) for m in top_flat.members]

@@ -21,10 +21,15 @@ def ratings(pairs):
 
 
 def spread(mean, n):
-    """A 1-5 distribution of n ratings with roughly this mean."""
-    lo, hi = math_floor(mean), math_floor(mean) + 1
-    w = mean - lo
-    return {lo: round(n * (1 - w)), hi: round(n * w)} if hi <= 5 else {5: n}
+    """n ratings on 1-5 with this mean and a realistic spread (sd ≈ 1): 30% spread evenly
+    over 1-5, the rest on the two scores around what makes the mean come out right."""
+    v = min(5.0, max(1.0, (mean - 0.3 * 3) / 0.7))
+    lo = min(4, math_floor(v))
+    w = v - lo
+    dist = {k: 0.3 * n / 5 for k in range(1, 6)}
+    dist[lo] += 0.7 * n * (1 - w)
+    dist[lo + 1] += 0.7 * n * w
+    return dist
 
 
 def math_floor(x):
@@ -166,3 +171,10 @@ def test_significant_but_tiny_differences_are_merged():
     pairs = [(("x", s, "card"), spread(m, 200_000)) for s, m in [("a", 3.76), ("b", 3.77), ("c", 3.78), ("d", 4.35)]]
     root = tree.grow(ratings(pairs), DIMS, ordered=set())
     assert [b.values for b in root.branches] == [["a", "b", "c"], ["d"]]
+
+
+def test_cells_from_avg_rows_with_spread_companions_know_the_variance():
+    rows = [{"d": "a", "w": 3, "m": 10.0, "m_n": 2, "m_ss": 250.0}]   # values 5 and 15
+    (key, st), = tree.cells_from_rows(rows, ["d"], "w", None, "m", ("m_n", "m_ss"))
+    assert (st.n, st.mean, st.ss) == (2, 10.0, 250.0)
+    assert tree.min_effect(st) == pytest.approx(0.05 * 5)          # sd of {5, 15} is 5

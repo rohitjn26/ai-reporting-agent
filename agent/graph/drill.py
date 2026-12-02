@@ -704,7 +704,6 @@ async def rank_change(
     current = sum(_num(r.get(measure)) for r in results[0])
     base = sum(_num(r.get(measure)) for r in results[1])
     delta = current - base
-    denom = abs(delta) or abs(base) or 1.0
     report = ChangeReport(measure, base, current, delta, [],
                           note=change_note(base, current, _agg_type(measure, view_meta)))
 
@@ -728,29 +727,67 @@ async def rank_change(
         if _mostly_blank(cur_v) or _mostly_blank(base_v):
             report.skipped[c.member] = _BLANK_NOTE
             continue
-        keys = set(cur_v) | set(base_v)
-        sizes = {k: max(abs(base_v.get(k, 0.0)), abs(cur_v.get(k, 0.0))) for k in keys}
-        cur_v, base_v = _fold_small(sizes, min_share, cur_v, base_v)
-        keys = set(cur_v) | set(base_v)
-        if len(keys) < 2:
-            report.skipped[c.member] = "only one member"
-            continue
-        base_sum = sum(base_v.values())
-        members = []
-        for k in keys:
-            b, cu = base_v.get(k, 0.0), cur_v.get(k, 0.0)
-            d = cu - b
-            expected = delta * (b / base_sum) if base_sum else 0.0
-            members.append(MemberChange(k, b, cu, d, d / delta if delta else None, d - expected))
-        members.sort(key=lambda m: (-abs(m.delta), str(m.value)))
-        surprises = sorted((abs(m.surprise) for m in members), reverse=True)
-        score = sum(surprises[:top_k]) / denom
-        report.rankings.append(ChangeRanking(c, score, members))
+        _rank_members(report, c, cur_v, base_v, min_share, top_k)
 
     report.rankings = _drop_duplicates(
         report.rankings, lambda m: (str(m.value), m.base, m.current), report.skipped)
     report.rankings.sort(key=_sort_key)
     return report
+
+
+def _rank_members(report: ChangeReport, c: Candidate, cur_v: dict, base_v: dict,
+                  min_share: float, top_k: int) -> None:
+    """Score one dimension's members for a ChangeReport (see the module docstring)."""
+    delta = report.delta
+    denom = abs(delta) or abs(report.base) or 1.0
+    keys = set(cur_v) | set(base_v)
+    sizes = {k: max(abs(base_v.get(k, 0.0)), abs(cur_v.get(k, 0.0))) for k in keys}
+    cur_v, base_v = _fold_small(sizes, min_share, cur_v, base_v)
+    keys = set(cur_v) | set(base_v)
+    if len(keys) < 2:
+        report.skipped[c.member] = "only one member"
+        return
+    base_sum = sum(base_v.values())
+    members = []
+    for k in keys:
+        b, cu = base_v.get(k, 0.0), cur_v.get(k, 0.0)
+        d = cu - b
+        expected = delta * (b / base_sum) if base_sum else 0.0
+        members.append(MemberChange(k, b, cu, d, d / delta if delta else None, d - expected))
+    members.sort(key=lambda m: (-abs(m.delta), str(m.value)))
+    surprises = sorted((abs(m.surprise) for m in members), reverse=True)
+    report.rankings.append(ChangeRanking(c, sum(surprises[:top_k]) / denom, members))
+
+
+def change_from_cells(measure: str, dims: list[str], base_cells: dict, cur_cells: dict,
+                      agg_type: Optional[str], *, min_share: float = 0.01, top_k: int = 3,
+                      skipped: Optional[dict] = None) -> ChangeReport:
+    """rank_change on cells: {key tuple over `dims`: total} for each period, fetched once
+    (one query per period instead of one per dimension per period). Same scores."""
+    base, current = sum(base_cells.values()), sum(cur_cells.values())
+    report = ChangeReport(measure, base, current, current - base, [], dict(skipped or {}),
+                          note=change_note(base, current, agg_type))
+    for i, d in enumerate(dims):
+        c = Candidate(d)
+        cur_v, base_v = _sum_by(cur_cells, i), _sum_by(base_cells, i)
+        if _unreadable({**base_v, **cur_v}):
+            report.skipped[d] = _UNREADABLE_NOTE
+            continue
+        if _mostly_blank(cur_v) or _mostly_blank(base_v):
+            report.skipped[d] = _BLANK_NOTE
+            continue
+        _rank_members(report, c, cur_v, base_v, min_share, top_k)
+    report.rankings = _drop_duplicates(
+        report.rankings, lambda m: (str(m.value), m.base, m.current), report.skipped)
+    report.rankings.sort(key=_sort_key)
+    return report
+
+
+def _sum_by(cells: dict, i: int) -> dict:
+    out: dict = {}
+    for key, v in cells.items():
+        out[key[i]] = out.get(key[i], 0.0) + v
+    return out
 
 
 async def rank_breakdown(

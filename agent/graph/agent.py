@@ -56,6 +56,17 @@ _agent = None
 SYSTEM_PROMPT = """\
 You are a data reporting agent.
 
+HARD RULE — report only what the data returned. The data says WHAT and WHERE (which
+segment, how much, when); it never says WHY. Don't add reasons that no query returned —
+not as fact, not as "likely", "probably", "could be due to" or "this suggests". No
+weather, holidays, shipping speed, weight, quality, customer behaviour or market trends
+unless a query result contains them.
+"Why" questions are answered by WHERE: when the user asks why something rose, fell, spiked
+or differs, call the analysis tool straight away — explain_change for a total over time
+(e.g. Nov-Dec vs the months before), explain_average for an average or a group vs the
+rest. Don't ask the user which dimension to check: the tools check every one. Report what
+they found. Never mention or offer a field that isn't in the schema.
+
 HARD RULE — every data question goes through build_query:
 - For ANY request that needs data (a chart, a table, a number, "which X has the most Y",
   a follow-up like "now by month"), your FIRST tool call is build_query. No exceptions.
@@ -104,6 +115,14 @@ Always call create_chart at the end — the user expects a visual result.
 query_cube shows you every row only for small results; for big ones you see a preview
 and row_count. Never summarise, bucket or total rows you cannot see — if the user needs
 a rollup, call build_query again for an aggregated query.
+Quote percentages, ratios ("after_vs_before": 2.72 = 2.7x) and shares from tool results;
+never compute your own.
+Describe exactly what the result and chart contain — when describing a series, take its
+lowest and highest values from the rows themselves (e.g. "$3.1M-$10.8M, peaking in Nov"). If they cover more than the user
+asked (all years when they asked for the last 2), don't describe the subset as if the
+chart showed it — call build_query again with the right range and chart that. Keep what
+the data shows apart from outside explanations: "orders double in Nov-Dec while freight
+per order stays flat" is data; "holiday shopping" is a guess — leave it out.
 
 Sometimes the existing measures and dimensions alone cannot produce what the user
 asked for, so you derive the result yourself — by writing new SQL, bucketing values
@@ -174,17 +193,24 @@ For an AVERAGE (a rating, an average price) explain_change also splits the chang
 make-up (drivers' make_up_part) and within-member differences.
 
 WHAT AN AVERAGE DEPENDS ON, OR WHY ONE GROUP DIFFERS — don't test causes one by one:
-- "What explains the low ratings?", "what affects X?", "when did the low ratings come in?"
-  -> build_query (the average, with the group's filters), then explain_average(measure, filters).
-- "Why does electronics rate lower than the rest?" -> build_query (the average by that
-  dimension), then explain_average(measure, filters, compare={"dimension", "values"}).
+- A group vs the others — "why does electronics rate lowest / toys highest?", "why is X
+  lower than the rest?" -> build_query (the average by that dimension), then
+  explain_average(measure, compare={"dimension": ..., "values": [the group]}). Never answer
+  these with a filter to the group: a tree inside one group says what varies within it,
+  not why it differs from the others.
+- What drives it within one group or overall — "what explains the low ratings?", "what
+  affects X in electronics?", "when did they come in?" -> explain_average(measure, filters).
 explain_average checks every sensible dimension and time at once and returns a tree.
-Narrate it top-down with numbers ("late deliveries average 2.9★ vs 4.2★ on time; within
-late ones, ..."), and always say whether it is per review or per item. Mention dimensions
-in `left_out` only if the user asked about them. A tree with no split, or a comparison
-with "note", is a finding: say plainly nothing checked explains it / the gap is across the
-board. Never call a difference under `minimum_effect` meaningful. To chart, pass
-`chart_query` to query_cube unchanged.
+Narrate it top-down with numbers, and say what is counted (`per`, and `why_per` if given)
+and whether it was a sample. Only claim what the result shows:
+- A comparison: say how much of the gap the top dimension's make-up explains; if it has
+  "note", the group differs across the board — say exactly that.
+- A tree: only its splits are drivers. Dimensions in `checked` without a split did NOT
+  move the average by `minimum_effect` — say "nothing else checked explains it", never
+  "secondary impact".
+- Never offer causes the data didn't test ("bought in smaller batches", "quality issues").
+  If one is worth checking, run the comparison that tests it.
+To chart, pass `chart_query` to query_cube unchanged.
 
 IMPORTANT query rules:
 - If build_query returns "_cube_unavailable", Cube is down or its schema is broken.
@@ -319,16 +345,16 @@ async def clear_thread(thread_id: str) -> None:
         for k in [k for k in cp.storage if k[0] == thread_id]:
             del cp.storage[k]
 
-# Summarise when message count exceeds this; the latest turn (from the last user
-# message on) is always kept as-is.
-SUMMARISE_AFTER = 10
+# Summarise only when the history sent to the model is genuinely large: old tool results
+# are already trimmed and the history is prompt-cached, so a long chat is cheap — a
+# summary per turn cost a Haiku call each time and lost the details. Keep the last
+# KEEP_TURNS user turns word for word.
+SUMMARISE_TOKENS = int(os.environ.get("SUMMARISE_TOKENS", "40000"))
+KEEP_TURNS = int(os.environ.get("SUMMARY_KEEP_TURNS", "3"))
 _SUMMARY_PREFIX = "[Conversation summary]"
 _SUMMARY_MODEL  = os.environ.get("SUMMARY_MODEL", "claude-haiku-4-5-20251001")
 
 
-# Reused across summarise calls so the httpx connection pool stays warm
-# (see the query_builder note on connection churn).
-@lru_cache(maxsize=None)
 def _summariser(model: str):
     return ChatAnthropic(model=model)
 
@@ -356,58 +382,69 @@ def _latest_turn_start(messages) -> int | None:
     return None
 
 
+def _estimate_tokens(messages: list) -> int:
+    """Rough size of what is sent (≈4 characters a token), tool calls included."""
+    chars = 0
+    for m in messages:
+        chars += len(m.content if isinstance(m.content, str) else json.dumps(m.content, default=str))
+        chars += len(json.dumps(getattr(m, "tool_calls", None) or [], default=str))
+    return chars // 4
+
+
+def _for_summary(m) -> str:
+    """One message as the summariser sees it: text, tool calls with their arguments, and
+    the head of tool results (where fields, filters and findings are)."""
+    if _is_summary(m):
+        return f"EARLIER SUMMARY: {m.content}"
+    if isinstance(m, ToolMessage):
+        return f"TOOL {m.name} RESULT: {_extract_text(m.content)[:600]}"
+    text = _extract_text(m.content)
+    calls = "".join(f"\n  CALLS {c['name']}({json.dumps(c.get('args', {}), default=str)[:300]})"
+                    for c in getattr(m, "tool_calls", None) or [])
+    return f"{m.type.upper()}: {text}{calls}"
+
+
 async def maybe_summarise(agent, thread_id: str) -> bool:
     """
-    If the stored message history for this thread is longer than SUMMARISE_AFTER,
-    ask a fast model to compress the old messages into one summary message
-    (stored as a HumanMessage so it rides in the history AFTER the system prompt,
-    keeping the cached tools+system prefix byte-stable), then remove the
-    originals from the graph state.
-
-    Returns True if summarisation happened, False otherwise.
-    Never runs when an interrupt is pending.
+    When the history sent to the model passes SUMMARISE_TOKENS, compress everything
+    before the last KEEP_TURNS user turns into one summary message, placed first, and
+    keep those turns word for word. Never runs when an interrupt is pending.
+    Returns True if it summarised.
     """
     config = {"configurable": {"thread_id": thread_id}}
     state  = await agent.aget_state(config)
-
-    # Don't touch state if a task is still pending (e.g. mid-interrupt).
     if state.next:
         return False
-
     messages = state.values.get("messages", [])
-    if len(messages) <= SUMMARISE_AFTER:
+    if _estimate_tokens(_trim_old_tool_results(messages)) <= SUMMARISE_TOKENS:
         return False
 
-    # Cut at the start of the latest turn (the last real user message), so we
-    # never orphan a ToolMessage from its tool_use. A turn with many tool steps
-    # is kept whole; everything before it is summarised.
-    cut = _latest_turn_start(messages)
-    if cut is None:
+    # cut at the start of a user turn, so no tool result is separated from its call
+    starts = [i for i, m in enumerate(messages) if isinstance(m, HumanMessage) and not _is_summary(m)]
+    if len(starts) <= KEEP_TURNS:
         return False
-    to_summarise = list(messages[:cut])
-    if not to_summarise or (len(to_summarise) == 1 and _is_summary(to_summarise[0])):
+    cut = starts[-KEEP_TURNS]
+    to_summarise, keep = messages[:cut], messages[cut:]
+    if all(_is_summary(m) for m in to_summarise):
         return False
-
-    conversation = "\n".join(
-        # A previous summary is carried over whole so it isn't lost on re-summarising.
-        f"{m.type.upper()}: {m.content if _is_summary(m) else _extract_text(m.content)}"
-        for m in to_summarise
-    )
 
     prompt = (
-        "Summarise this agent conversation in under 120 words. "
-        "Capture: what the user asked for, which cubes/measures/dimensions were used, "
-        "any config changes made, and the current state of things.\n\n"
-        + conversation
+        "Summarise this data-analysis conversation in under 200 words, for the assistant "
+        "to continue it. Keep, with exact names and numbers: the view and the fields used "
+        "(measures, dimensions, filters), what each analysis found (top drivers with their "
+        "numbers, and what was checked and ruled out), anything saved or changed (graphs, "
+        "fields, configs — with ids), fields reported missing, and every correction or "
+        "preference the user gave. Drop chit-chat.\n\n"
+        + "\n".join(_for_summary(m) for m in to_summarise)
     )
-
     summariser = _summariser(_SUMMARY_MODEL)
     response   = await summariser.ainvoke([HumanMessage(content=prompt)])
     summary    = response.content if isinstance(response.content, str) else _extract_text(response.content)
 
-    remove_ops   = [RemoveMessage(id=m.id) for m in to_summarise]
-    summary_msg  = HumanMessage(content=f"{_SUMMARY_PREFIX}\n{summary}")
-    await agent.aupdate_state(config, {"messages": remove_ops + [summary_msg]})
+    # summary first, then the kept turns: re-added under new ids so they land after it
+    kept = [m.model_copy(update={"id": str(uuid.uuid4())}) for m in keep]
+    await agent.aupdate_state(config, {"messages": [RemoveMessage(id=m.id) for m in messages]
+                                       + [HumanMessage(content=f"{_SUMMARY_PREFIX}\n{summary}")] + kept})
     return True
 
 
@@ -570,7 +607,8 @@ async def run_cube_query(query: dict, limit: int = 50) -> dict:
 
 
 @tool
-async def build_query(request: str, config: RunnableConfig, context: str = "") -> str:
+async def build_query(request: str, config: RunnableConfig, state: Annotated[dict, InjectedState],
+                      context: str = "") -> str:
     """
     Translate a natural-language data request into a validated Cube query.
 
@@ -614,9 +652,20 @@ async def build_query(request: str, config: RunnableConfig, context: str = "") -
     # build_query is sync (structured LLM call) — run off the event loop.
     # examples_fn: past requests users confirmed/corrected on the chosen view,
     # shown to the model as few-shot examples (graph/feedback.py).
+    # the view the conversation is on, so a follow-up isn't routed to another dataset
+    previous = None
+    for m in reversed(state.get("messages", [])):
+        if isinstance(m, ToolMessage) and m.name == "build_query":
+            try:
+                previous = json.loads(_tool_output_text(m.content)).get("_view")
+            except (ValueError, AttributeError):
+                previous = None
+            if previous:
+                break
     query = await asyncio.to_thread(qb.build_query, request, metadata,
                                     context=context or None, cubes=cubes,
-                                    examples_fn=feedback.examples_for, config=config)
+                                    examples_fn=feedback.examples_for, config=config,
+                                    previous_view=previous)
     if isinstance(query, dict) and query.get("_view_error"):
         # A single query can't span two views. Stop the tool chain here and hand the
         # boundary back to the model to explain — don't let it fall through to query_cube.
@@ -684,6 +733,35 @@ def _round(x: float) -> float:
     return round(x, 2) if isinstance(x, float) else x
 
 
+_COMPARE_WORDS = re.compile(r"\b(?:vs\.?|versus|compar\w*|than|against|relative\s+to)\b"
+                            r"|\bfrom\b.+\bto\b", re.I)
+
+
+def _latest_user_text(messages: list) -> str:
+    for m in reversed(messages or []):
+        if isinstance(m, HumanMessage) and isinstance(m.content, str) and not _is_summary(m):
+            return m.content
+    return ""
+
+
+def _asks_to_compare(text: str) -> bool:
+    """The user named a comparison ("vs last year", "compared to Q2", "from Sep to Oct")."""
+    return bool(_COMPARE_WORDS.search(text or ""))
+
+
+async def _empty_period_note(measure: str, time_dimension: str, filters: list, empty: list) -> str:
+    """What to tell the user when a period has no data: where the data actually is."""
+    span = await _data_span(measure, time_dimension, filters)
+    where = f" This data runs from {span[0]} to {span[1]}." if span else ""
+    return (f"No data between {empty[0]} and {empty[1]}, so there is nothing to compare.{where} "
+            f"Relative periods count back from today ({date.today().isoformat()}). Tell the user "
+            "and offer a period that has data, as explicit dates.")
+
+
+def _ratio(after, before):
+    return round(after / before, 2) if before else None
+
+
 def _drivers(report: drill.ChangeReport, dims: int, members: int) -> list[dict]:
     """The top of a ChangeReport, small enough to hand the model."""
     out = []
@@ -692,7 +770,7 @@ def _drivers(report: drill.ChangeReport, dims: int, members: int) -> list[dict]:
             "dimension": r.candidate.member,
             "score": _round(r.score),
             "members": [{"value": m.value, "before": _round(m.base), "after": _round(m.current),
-                         "change": _round(m.delta),
+                         "change": _round(m.delta), "after_vs_before": _ratio(m.current, m.base),
                          "share_of_change": None if m.contribution is None else _round(m.contribution)}
                         for m in r.members[:members]],
         })
@@ -743,6 +821,13 @@ async def explain_change(
     problem = guard.check_provenance(scope, state.get("messages", []))
     if problem:
         return json.dumps({"error": problem, "guard": "build_query_required"})
+    for name, dr in (("period", period), ("compare_period", compare_period)):
+        if (why := qb.bad_date_range(dr)):
+            return json.dumps({"error": f"{name}: {why}"})
+    # the model sometimes invents a comparison window; use one only if the user asked for it
+    compare_note = None
+    if compare_period is not None and not _asks_to_compare(_latest_user_text(state.get("messages", []))):
+        compare_period, compare_note = None, "the question didn't name a comparison, so the default window was used"
     try:
         metadata, _ = await _fetch_cube_metadata()
     except (httpx.HTTPStatusError, httpx.TransportError) as e:
@@ -772,22 +857,20 @@ async def explain_change(
                     scope, view_meta, run, a_scope=drill._with_range(scope, time_dimension, previous),
                     b_scope=drill._with_range(scope, time_dimension, current),
                     distances=distances, stats=col_stats)
+                if not gap.rows_a or not gap.rows_b:
+                    return json.dumps({"error": await _empty_period_note(
+                        measure, time_dimension, filters, previous if not gap.rows_a else current)})
                 return json.dumps({"period": current, "compare_period": previous,
-                                   "compare_basis": basis, **_gap_out(gap, "before", "after")},
+                                   "compare_basis": basis, "compare_note": compare_note,
+                                   **_gap_out(gap, "before", "after"),
+                                   "instruction": _DATA_ONLY},
                                   default=str)
-            report = await drill.rank_change(scope, view_meta, run, time_dimension=time_dimension,
-                                             period=current, compare_period=previous,
-                                             distances=distances, stats=col_stats)
-            inside = None
+            report, inside = await _change_on_cells(run, view_meta, col_stats, measure, time_dimension,
+                                                    filters, current, previous)
+            if not report.base or not report.current:   # nothing to explain: say where the data is
+                return json.dumps({"error": await _empty_period_note(
+                    measure, time_dimension, filters, previous if not report.base else current)})
             top = report.rankings[0] if report.rankings else None
-            if top and top.members[0].value != drill.OTHER:
-                segment = {top.candidate.member: top.members[0].value}
-                sub = {**scope, "filters": filters + [drill.segment_filter(*next(iter(segment.items())))]}
-                inside = {"segment": segment,
-                          "drivers": _drivers(await drill.rank_change(
-                              sub, view_meta, run, time_dimension=time_dimension,
-                              period=current, compare_period=previous, max_candidates=12,
-                              distances=distances, stats=col_stats), 2, 3)}
         except drill.NotAdditive as e:
             return json.dumps({"error": str(e), "instruction": (
                 "Tell the user this measure is an average, ratio or distinct count, which "
@@ -801,6 +884,8 @@ async def explain_change(
         "before": _round(report.base), "after": _round(report.current),
         "change": _round(report.delta),
         "pct_change": _round(report.delta / report.base * 100) if report.base else None,
+        "after_vs_before": _ratio(report.current, report.base),
+        "compare_note": compare_note,
         "drivers": _drivers(report, 3, 5),
         "inside_top": inside,
         "skipped": report.skipped or None,
@@ -832,7 +917,13 @@ async def explain_change(
         out["chart_query"] = {"measures": [measure], "dimensions": [top.candidate.member],
                               "filters": filters, "order": {measure: "desc"},
                               "time_dimensions": [{"dimension": time_dimension, "dateRange": current}]}
+    out["instruction"] = _DATA_ONLY
     return json.dumps({k: v for k, v in out.items() if v not in (None, [])}, default=str)
+
+
+_DATA_ONLY = ("Report only these numbers: which segments changed or differ, by how much, and "
+              "their share. Don't add reasons the data doesn't contain (no 'likely due to', "
+              "'could be', 'suggests'); the data shows where, not why.")
 
 
 def _r3(x):
@@ -906,14 +997,114 @@ def _time_label(value: Any, granularity: str) -> str:
     return v[:7] if granularity == "month" else v[:10]
 
 
+def _inline(sql: str, params: list) -> str:
+    """Cube's $1.. placeholders filled in as literals (for EXPLAIN only) — outside quoted
+    strings, so a label like '$2,500+' isn't mistaken for parameter 2."""
+    def fill(part: str) -> str:
+        return re.sub(r"\$(\d+)(?!\d)", lambda m: (
+            ("NULL" if params[int(m.group(1)) - 1] is None
+             else "'" + str(params[int(m.group(1)) - 1]).replace("'", "''") + "'")
+            if 0 < int(m.group(1)) <= len(params) else m.group(0)), part)
+    parts = re.split(r"('(?:[^']|'')*')", sql)       # odd indexes are quoted strings
+    return "".join(p if i % 2 else fill(p) for i, p in enumerate(parts))
+
+
+async def _plan_error(q: dict) -> str | None:
+    """Why Postgres can't plan the SQL Cube generates for `q`, or None. EXPLAIN only —
+    nothing runs — so a broken field is found in milliseconds, whatever the table size."""
+    import asyncpg
+    async with httpx.AsyncClient(timeout=30) as c:
+        r = await c.get(f"{CUBE_URL}/cubejs-api/v1/sql", params={"query": json.dumps(_to_cube(q))},
+                        headers={"Authorization": f"Bearer {CUBE_API_SECRET}"})
+    body = r.json()
+    if body.get("error"):
+        return str(body["error"])
+    sql, params = body["sql"]["sql"]
+    conn = await asyncpg.connect(DATA_DB_URL)
+    try:
+        await conn.execute("EXPLAIN " + _inline(sql, params))
+    except asyncpg.PostgresError as e:
+        return str(e)
+    finally:
+        await conn.close()
+    return None
+
+
+def _ordered_candidates(scope: dict, view_meta: list[dict], stats, start: str, graph: dict,
+                        exclude=()) -> list[str]:
+    """Category dimensions to split by, nearest cube to the grain first (per item: products
+    and sellers before customers), fewest values first within a distance — cheap to fetch
+    and splits that read well. Join safety is applied later (tree.pick_candidates)."""
+    dims_meta = {d["name"]: d for v in view_meta for d in v.get("dimensions", [])}
+    dist = tree.hops(start, graph)
+    names = [c.member for c in drill.candidates(scope, view_meta, None, stats)
+             if not c.is_time and c.member not in exclude]
+    names.sort(key=lambda n: (dist.get(drill._source_cube(dims_meta[n]), 99) if n in dims_meta else 99,
+                              getattr((stats or {}).get(n), "distinct", None) or 10))
+    return names
+
+
+async def _library_configs() -> list[dict]:
+    async with httpx.AsyncClient(timeout=10) as c:
+        r = await c.get(f"{LIBRARY_API}/v1/CUBE_CONFIG")
+        r.raise_for_status()
+    return r.json().get("data", [])
+
+
+async def _change_on_cells(run, view_meta, stats, measure: str, time_dimension: str,
+                           filters: list[dict], current: list, previous: list):
+    """explain_change for a total, from one cells query per period (sum of the measure by
+    every candidate at once) instead of one query per dimension per period; candidates
+    are the safe-join ones the driver tree uses. -> (ChangeReport, inside_top or None)."""
+    if not drill.is_additive(measure, view_meta):
+        raise drill.NotAdditive(f"'{measure}' isn't a sum or count, so it can't be split into "
+                                "per-segment contributions")
+    graph = tree.join_graph(await _library_configs())
+    start = drill.measure_cube({"measures": [measure]}, view_meta)
+    safe, fans = tree.safe_cubes(start, graph)
+    ordered = _ordered_candidates({"measures": [measure], "filters": filters}, view_meta, stats, start, graph)
+    picked, skipped = tree.pick_candidates(ordered, view_meta, safe, fans, stats, 2)
+
+    def q(period):
+        return {"measures": [measure], "dimensions": picked, "filters": filters, "limit": tree.CELL_LIMIT,
+                "time_dimensions": [{"dimension": time_dimension, "dateRange": period}]}
+
+    for _ in range(4):
+        if await _plan_error(q(current)):   # a broken field would sink the query: drop it
+            bad = {c: e for c in picked if (e := await _plan_error({**q(current), "dimensions": [c], "limit": 1}))}
+            if not bad:
+                raise CubeQueryError((await _plan_error(q(current)))[:300])
+            for c, e in bad.items():
+                picked.remove(c)
+                skipped[c] = f"its SQL fails: {e[:120]}"
+            continue
+        base_rows, cur_rows = await asyncio.gather(run(q(previous)), run(q(current)))
+        if max(len(base_rows), len(cur_rows)) >= tree.CELL_LIMIT and picked:
+            skipped[picked.pop()] = "left out: too many combinations"
+            continue
+        break
+    cells = lambda rows: {tuple(r.get(d) for d in picked): drill._num(r.get(measure)) for r in rows}
+    base_c, cur_c = cells(base_rows), cells(cur_rows)
+    agg = drill._agg_type(measure, view_meta)
+    report = drill.change_from_cells(measure, picked, base_c, cur_c, agg, skipped=skipped)
+    inside = None
+    top = report.rankings[0] if report.rankings else None
+    if top and top.members[0].value != drill.OTHER:   # the same breakdown inside the top member: no query
+        i, v = picked.index(top.candidate.member), top.members[0].value
+        keep = lambda c: {k: x for k, x in c.items() if k[i] == v}
+        rest = [d for d in picked if d != top.candidate.member]
+        drop = lambda c: {tuple(x for j, x in enumerate(k) if j != i): val for k, val in c.items()}
+        inside = {"segment": {top.candidate.member: v},
+                  "drivers": _drivers(drill.change_from_cells(measure, rest, drop(keep(base_c)),
+                                                              drop(keep(cur_c)), agg), 2, 3)}
+    return report, inside
+
+
 async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_item):
     """Everything explain_average fetches: (cells, candidates, ordered dims, notes) or an
     error dict. One cells query (cached), plus a couple of small ones to size it."""
     view = measure.split(".")[0]
-    async with httpx.AsyncClient(timeout=10) as c:
-        r = await c.get(f"{LIBRARY_API}/v1/CUBE_CONFIG")
-        r.raise_for_status()
-    configs = r.json().get("data", [])
+    configs = await _library_configs()
     graph = tree.join_graph(configs)
     mcube = drill.measure_cube({"measures": [measure]}, view_meta)
     dims_meta = {d["name"]: d for v in view_meta for d in v.get("dimensions", [])}
@@ -921,19 +1112,27 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
     _, fans = tree.safe_cubes(mcube, graph)
     cmp_cube = drill._source_cube(dims_meta[compare["dimension"]]) if compare and compare.get("dimension") in dims_meta else None
 
-    if per_item is None:   # the engine decides: per item only when the comparison needs it
-        per_item = bool(cmp_cube and cmp_cube in fans)
-    if not per_item and cmp_cube in fans:
-        return {"error": f"{compare['dimension']} can't be compared per review: a review's "
-                         "order can have several. Run it per item (per_item=true)."}
-    start, per = mcube, "review"
+    # a filter on a one-to-many dimension (category, for a review) has no single value per
+    # row either: per row it would mean "rows whose order has any such item"
+    fan_filter = next((f["member"] for f in qb._flat_filters(filters)
+                       if f.get("member") in dims_meta and drill._source_cube(dims_meta[f["member"]]) in fans), None)
+    fan_cube = (cmp_cube if cmp_cube in fans else None) or \
+        (drill._source_cube(dims_meta[fan_filter]) if fan_filter else None)
+    if per_item is None:   # the engine decides: per item only when the question needs it
+        per_item = bool(fan_cube)
+    if not per_item and fan_cube:
+        return {"error": f"{(compare or {}).get('dimension') or fan_filter} has several values per "
+                         f"{mcube} row, so it can't be used per {mcube}. Run it per item (per_item=true)."}
+    why_per = (f"counted per item: {(compare or {}).get('dimension') if cmp_cube in fans else fan_filter} "
+               f"belongs to each item, not to each {mcube} row") if fan_cube else None
+    start = mcube
     if per_item:
-        target = cmp_cube or min(fans, key=lambda f: f)   # no comparison: the first fan-out cube
+        target = fan_cube or cmp_cube or min(fans, key=lambda f: f)
         start = tree.grain_for(mcube, target, graph) if target else None
         if not start or not value:
             return {"error": "per item isn't available here: it needs a per-row value for the "
                              "measure and a one-to-many step to count items across"}
-        per = start.split("_")[-1].rstrip("s") or "item"
+    per = tree.cube_title(start, view_meta, configs)
     weight = tree.count_measure(view, start, view_meta)
     if not weight:
         return {"error": f"no count measure on {start} to weight rows by", "instruction": _ONLY_AVERAGES}
@@ -946,19 +1145,19 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
         rating, n_values = len(probe) <= tree.RATING_MAX_VALUES, len(probe)
     if per_item and not rating:
         return {"error": "per item needs the measure's value as a small set of values (a rating)"}
+    # any other average: its hidden companions (Cube builder) give the spread inside cells
+    alias = next((m.get("aliasMember") for m in drill._view_members(view_meta, view, "measures")
+                  if m["name"] == measure), None)
+    by_alias = {m.get("aliasMember"): m["name"] for m in drill._view_members(view_meta, view, "measures")}
+    spread = (by_alias.get(f"{alias}_nvals"), by_alias.get(f"{alias}_sumsq")) if alias and not rating else (None, None)
+    spread = spread if all(spread) else None
 
     safe, fans = tree.safe_cubes(start, graph)
     if value:   # the value's own cube is reached per item; the add-up check guards it
         safe.add(drill._source_cube(dims_meta[value]))
     scope = {"measures": [measure], "filters": filters}
-    # nearest cubes to the grain first (per item: products and sellers before customers);
-    # within a cube, the stats-based order drill.candidates gives
-    dist = tree.hops(start, graph)
-    ordered_names = [c.member for c in drill.candidates(scope, view_meta, None, stats)
-                     if not c.is_time and c.member not in (value, (compare or {}).get("dimension"))]
-    # within a distance, fewest values first: cheap to fetch, and splits that read well
-    ordered_names.sort(key=lambda n: (dist.get(drill._source_cube(dims_meta[n]), 99) if n in dims_meta else 99,
-                                      getattr((stats or {}).get(n), "distinct", None) or 10))
+    ordered_names = _ordered_candidates(scope, view_meta, stats, start, graph,
+                                        exclude=(value, (compare or {}).get("dimension")))
 
     # one time bucket, coarse enough for ≤ ~24 buckets over the data's range
     time_dim, gran, n_buckets = None, None, 1
@@ -979,15 +1178,33 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
     extra = n_buckets * (n_values if rating else 1) * n_compare
     picked, skipped = tree.pick_candidates(ordered_names, view_meta, safe, fans, stats, extra)
 
-    for attempt in range(3):
+    # big tables: a reproducible random share of rows, through the grain's sample bucket
+    value_set = [{"member": value, "operator": "set"}] if value and rating else []
+    all_rows = sum(drill._num(r.get(weight)) for r in await run(
+        {"measures": [weight], "filters": filters + value_set}))
+    share = tree.sample_share(all_rows)
+    bucket = next((d["name"] for d in dims_meta.values() if d.get("aliasMember") == f"{start}.sample_bucket"), None)
+    sample = [{"member": bucket, "operator": "lt", "values": [str(share)]}] if share < 100 and bucket else []
+    if share < 100 and not bucket:
+        share = 100   # no sample bucket on this cube: explain all rows, slower
+
+    for attempt in range(4):
         dims = picked + ([compare["dimension"]] if compare else []) + ([value] if rating else [])
-        q = {"measures": [weight] + ([] if rating else [measure]), "dimensions": dims,
-             "filters": filters, "limit": tree.CELL_LIMIT}
+        q = {"measures": [weight] + ([] if rating else [measure]) + list(spread or []), "dimensions": dims,
+             "filters": filters + sample, "limit": tree.CELL_LIMIT}
         if time_dim:
             q["time_dimensions"] = [{"dimension": time_dim, "granularity": gran}]
-        key = (view, measure, per, json.dumps(filters, sort_keys=True), tuple(dims), time_dim, gran)
+        key = (view, measure, per, json.dumps(filters + sample, sort_keys=True), tuple(dims), time_dim, gran)
         cells = tree.cache_get(key)
         if cells is None:
+            if await _plan_error(q):   # a broken field would sink the whole query: find and drop it
+                bad = {c: e for c in picked if (e := await _plan_error({**q, "dimensions": [c], "limit": 1}))}
+                if not bad:
+                    return {"error": f"Cube can't run the cells query: {(await _plan_error(q))[:300]}"}
+                for c, e in bad.items():
+                    picked.remove(c)
+                    skipped[c] = f"its SQL fails: {e[:120]}"
+                continue
             rows = await run(q)
             if len(rows) >= tree.CELL_LIMIT and picked:
                 skipped[picked.pop()] = "left out: too many combinations"
@@ -997,11 +1214,11 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
                 for row in rows:
                     row[tkey] = _time_label(row.get(tkey) or row.get(time_dim), gran)
             key_dims = [d for d in dims if d != value] + ([tkey] if tkey else [])
-            total_q = {"measures": [weight], "filters": filters + (
-                [{"member": value, "operator": "set"}] if value and rating else [])}
-            total = sum(drill._num(r.get(weight)) for r in await run(total_q))
+            total = all_rows if not sample else sum(drill._num(r.get(weight)) for r in await run(
+                {"measures": [weight], "filters": filters + value_set + sample}))
             cells = tree.Cells(key_dims, tree.cells_from_rows(rows, key_dims, weight, value if rating else None,
-                                                              measure), rating, per, total)
+                                                              measure, spread),
+                               rating or bool(spread), per, total, start)
             tree.cache_put(key, cells)
         break
     else:
@@ -1013,7 +1230,9 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
                          "some dimension counts rows more than once, so the tree would be wrong"}
     cands = picked + ([f"{time_dim}.{gran}"] if time_dim else [])
     ordered = {f"{time_dim}.{gran}"} if time_dim else set()
-    return cells, cands, ordered, skipped
+    note = ({"share_percent": share, "rows_used": round(cells.total), "rows_total": round(all_rows)}
+            if sample else None)
+    return cells, cands, ordered, skipped, note, why_per
 
 
 @tool
@@ -1045,11 +1264,13 @@ async def explain_average(
                   dimension sits behind a one-to-many join (a review's order has many items)
 
     Returns:
-        JSON: `per` ("review" or "item" — always say which), the tree (rows, avg, split_by,
+        JSON: `per` (what one counted row is, e.g. "Order Reviews" or "Order Items" — always
+        say it), the tree (rows, avg, split_by,
         branches with their values, p), dimensions left out and why, and for a comparison
         the gap split into make-up vs within-member differences. A tree with no split means
         nothing checked moves the average by the minimum effect — say so; don't guess.
-        `chart_query` (when given) charts the top split.
+        `chart_query` (when given) charts the top split. With `sample`, a big table was
+        explained from a random share of its rows: say so ("based on a 10% sample").
     """
     filters = [f for f in filters if not (compare and f.get("member") == compare.get("dimension"))]
     wanted = {"measures": [measure], "filters": filters,
@@ -1064,12 +1285,13 @@ async def explain_average(
         got = await _tree_inputs(run, view_meta, stats, measure, filters, compare, per_item)
         if isinstance(got, dict):
             return got
-        cells, cands, ordered, skipped = got
+        cells, cands, ordered, skipped, sample, why_per = got
+        per_item_used = cells.grain != drill.measure_cube({"measures": [measure]}, view_meta)
         echoes = tree.restating(cells, cands)
         cands = [c for c in cands if c not in echoes]
         skipped = {**echoes, **skipped}
         out = {"measure": measure, "per": cells.per,
-               "minimum_effect": tree.min_effect(cells.stat().mean, cells.rating),
+               "minimum_effect": _r3(tree.min_effect(cells.stat())),
                "checked": cands}
         if compare:
             ci = cells.dims.index(compare["dimension"])
@@ -1089,7 +1311,7 @@ async def explain_average(
         else:
             root = tree.grow(cells, cands, ordered)
             out["tree"] = root.to_dict()
-            if root.split and cells.per == "review":   # per item, Cube can't chart the same numbers
+            if root.split and not per_item_used:      # per item, Cube can't chart the same numbers
                 chart = {"measures": [measure], "filters": filters}
                 if root.split in ordered:                  # the time bucket: "view.dim.granularity"
                     dim, gran = root.split.rsplit(".", 1)
@@ -1099,9 +1321,49 @@ async def explain_average(
                 out["chart_query"] = chart
         if skipped:
             out["left_out"] = skipped
+        if sample:   # the answer must say it's a sample
+            out["sample"] = sample
+        if why_per:
+            out["why_per"] = why_per
         return out
 
-    return json.dumps(await _on_engine(measure, work), default=str)
+    result = await _on_engine(measure, work)
+    if "error" not in result:
+        result["instruction"] = _DATA_ONLY
+    return json.dumps(result, default=str)
+
+
+async def _data_span(measure: str, time_dimension: str, filters: list) -> tuple[str, str] | None:
+    """(first month, last month) with data for this measure, or None."""
+    q = {"measures": [measure], "filters": filters or [],
+         "time_dimensions": [{"dimension": time_dimension, "granularity": "month"}]}
+    try:
+        async with httpx.AsyncClient(timeout=60) as client:
+            rows = await _load_rows(client, q)
+    except (httpx.HTTPError, CubeQueryError):
+        return None
+    months = sorted(str(r.get(f"{time_dimension}.month"))[:7] for r in rows if r.get(f"{time_dimension}.month"))
+    return (months[0], months[-1]) if months else None
+
+
+async def _with_data_span(query: dict, out: str) -> str:
+    """An empty result for a date range gets the months the data actually covers, so the
+    agent can say "this data runs Jan 2019 - Dec 2025" instead of guessing — relative
+    ranges ("last 2 months") count back from today, which may be past the data."""
+    try:
+        parsed = json.loads(out)
+    except ValueError:
+        return out
+    ranged = [td for td in query.get("time_dimensions") or [] if td.get("dateRange")]
+    if not isinstance(parsed, dict) or parsed.get("row_count") != 0 or not ranged or not query.get("measures"):
+        return out
+    td = ranged[0]
+    span = await _data_span(query["measures"][0], td["dimension"], query.get("filters") or [])
+    if span:
+        parsed["note"] = (f"No rows for {td['dateRange']}. This data's {td['dimension'].split('.', 1)[-1]} runs "
+                          f"from {span[0]} to {span[1]}. Relative ranges count back from today "
+                          f"({date.today().isoformat()}). Tell the user, and offer the latest period with data.")
+    return json.dumps(parsed, default=str)
 
 
 def guarded_query_cube(mcp_query_cube):
@@ -1126,7 +1388,8 @@ def guarded_query_cube(mcp_query_cube):
         if problem:
             print(f"[guard] query_cube rejected: {problem[:120]}")
             return json.dumps({"error": problem, "guard": "build_query_required"})
-        return compact_result(args, _tool_output_text(await mcp_query_cube.ainvoke(args)))
+        out = compact_result(args, _tool_output_text(await mcp_query_cube.ainvoke(args)))
+        return await _with_data_span(args, out)
 
     query_cube.description = (
         (mcp_query_cube.description or query_cube.description)

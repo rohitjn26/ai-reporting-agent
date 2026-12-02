@@ -192,3 +192,25 @@ def test_build_query_marks_the_schema_for_caching():
     schema_msg = seen[0][1][1]
     assert schema_msg[0]["text"].startswith("Schema:")
     assert schema_msg[0]["cache_control"] == {"type": "ephemeral"}
+
+
+async def test_an_empty_ranged_result_says_what_period_the_data_covers(monkeypatch):
+    import json
+    from graph import agent
+
+    async def rows(client, q):
+        assert q["time_dimensions"][0]["granularity"] == "month"
+        return [{"v.created_at.month": "2019-01-01T00:00:00.000"}, {"v.created_at.month": "2025-12-01T00:00:00.000"}]
+    monkeypatch.setattr(agent, "_load_rows", rows)
+    q = {"measures": ["v.freight"], "time_dimensions": [{"dimension": "v.created_at", "dateRange": "last 2 months"}]}
+    out = json.loads(await agent._with_data_span(q, json.dumps({"row_count": 0, "rows": []})))
+    assert "from 2019-01 to 2025-12" in out["note"] and "last 2 months" in out["note"]
+    full = json.dumps({"row_count": 3, "rows": [1, 2, 3]})
+    assert await agent._with_data_span(q, full) == full                  # only empty results
+
+
+def test_inline_leaves_dollar_signs_inside_labels_alone():
+    from graph import agent
+    sql = "SELECT CASE WHEN v < $1 THEN '1: under $250' ELSE '$2,500+' END FROM t WHERE d >= $2"
+    assert agent._inline(sql, [250, "2024-01-01"]) == \
+        "SELECT CASE WHEN v < '250' THEN '1: under $250' ELSE '$2,500+' END FROM t WHERE d >= '2024-01-01'"

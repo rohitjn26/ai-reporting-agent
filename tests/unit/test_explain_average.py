@@ -17,6 +17,7 @@ META = [{"name": V, "measures": [
     {"name": "v.total", "aggType": "sum", "aliasMember": "items.total"}],
     "dimensions": [
         {"name": "v.score", "type": "number", "aliasMember": "reviews.score"},
+        {"name": "v.reviews_sample_bucket", "type": "number", "aliasMember": "reviews.sample_bucket"},
         {"name": "v.created", "type": "time", "aliasMember": "reviews.created"},
         {"name": "v.delay", "type": "string", "aliasMember": "orders.delay"},
         {"name": "v.state", "type": "string", "aliasMember": "customers.state"},
@@ -45,7 +46,7 @@ def make_orders():
         cats = random.choice([["electronics"], ["electronics", "home"], ["home"]])
         late_p = 0.6 if "electronics" in cats else 0.1
         delay = "late" if random.random() < late_p else "on_time"
-        orders.append({"delay": delay, "state": random.choice(["SP", "RJ"]),
+        orders.append({"delay": delay, "state": random.choice(["SP", "RJ"]), "bucket": i % 100,
                        "score": random.choice([1, 2, 3, 4] if delay == "late" else [4, 5]),
                        "year": random.choice(["2023", "2024"]),
                        "items": cats})
@@ -53,6 +54,7 @@ def make_orders():
 
 
 ORDERS = make_orders()
+BROKEN: dict = {}   # dimensions tuple -> plan error, for the broken-field test
 
 
 async def fake_run(q):
@@ -63,6 +65,9 @@ async def fake_run(q):
     groups = {}
     for o in ORDERS:
         if any(f.get("operator") == "set" for f in q.get("filters", [])) and o["score"] is None:
+            continue
+        if any(f["member"].endswith("sample_bucket") and o["bucket"] >= int(f["values"][0])
+               for f in q.get("filters", []) if f.get("operator") == "lt"):
             continue
         rows = [dict(o, category=c) for c in o["items"]] if per_item else [o]
         for r in rows:
@@ -114,6 +119,11 @@ def fakes(monkeypatch):
     monkeypatch.setattr(agent, "_fetch_cube_metadata", meta)
     monkeypatch.setattr(agent, "_cube_load", load)
     monkeypatch.setattr(agent, "drill_context", context)
+
+    async def plans(q):   # no Cube /sql or Postgres here: every query plans unless a test says not
+        return BROKEN.get(tuple(q.get("dimensions", [])))
+    monkeypatch.setattr(agent, "_plan_error", plans)
+    BROKEN.clear()
     real = agent.httpx.AsyncClient
     monkeypatch.setattr(agent.httpx, "AsyncClient",
                         lambda **kw: Lib() if kw.get("timeout") == 10 else real(**kw))
@@ -130,7 +140,7 @@ async def _call(args, built):
 
 async def test_tree_per_review_splits_on_delay_and_leaves_out_fan_out_dimensions():
     out = await _call({"measure": "v.avg_score"}, {"measures": ["v.avg_score"]})
-    assert out["per"] == "review"
+    assert out["per"] == "reviews"
     t = out["tree"]
     assert t["split_by"] == "v.delay"
     assert [b["values"] for b in t["branches"]] == [["late"], ["on_time"]]
@@ -138,13 +148,14 @@ async def test_tree_per_review_splits_on_delay_and_leaves_out_fan_out_dimensions
     assert late == pytest.approx(2.5, abs=0.1) and on_time == pytest.approx(4.5, abs=0.1)
     assert "v.category" in out["left_out"] and "more than once" in out["left_out"]["v.category"]
     assert out["chart_query"] == {"measures": ["v.avg_score"], "filters": [], "dimensions": ["v.delay"]}
+    assert "where, not why" in out["instruction"]
 
 
 async def test_comparing_a_fan_out_dimension_runs_per_item_and_finds_the_make_up():
     built = {"measures": ["v.avg_score"], "dimensions": ["v.category"]}
     out = await _call({"measure": "v.avg_score",
                        "compare": {"dimension": "v.category", "values": ["electronics"]}}, built)
-    assert out["per"] == "item"
+    assert out["per"] == "items"
     cmp = out["comparison"]
     assert cmp["avg_segment"] < cmp["avg_others"]
     assert cmp["by_dimension"][0]["dimension"] == "v.delay"
@@ -176,3 +187,36 @@ async def test_needs_build_query_and_an_average():
     assert out["guard"] == "build_query_required"
     out = await _call({"measure": "v.total"}, {"measures": ["v.total"]})
     assert "averages" in out["instruction"]
+
+
+async def test_a_big_table_is_explained_from_a_sample(monkeypatch):
+    monkeypatch.setattr(tree, "SAMPLE_ABOVE", 1000)
+    monkeypatch.setattr(tree, "SAMPLE_TARGET", 1000)      # 4000 reviews -> keep 25%
+    out = await _call({"measure": "v.avg_score"}, {"measures": ["v.avg_score"]})
+    assert out["sample"] == {"share_percent": 25, "rows_used": 1000, "rows_total": 4000}
+    assert out["tree"]["rows"] == 1000 and out["tree"]["split_by"] == "v.delay"
+
+
+async def test_a_field_whose_sql_fails_is_left_out_not_fatal():
+    BROKEN[("v.state",)] = 'column "day_count" does not exist'
+    real = agent._plan_error
+
+    async def plans(q):   # the full cells query fails while state is in it
+        if "v.state" in q.get("dimensions", []):
+            return 'column "day_count" does not exist'
+        return None
+    agent._plan_error = plans
+    try:
+        out = await _call({"measure": "v.avg_score"}, {"measures": ["v.avg_score"]})
+    finally:
+        agent._plan_error = real
+    assert "v.state" not in out["checked"] and "its SQL fails" in out["left_out"]["v.state"]
+    assert out["tree"]["split_by"] == "v.delay"
+
+
+async def test_a_filter_on_a_per_item_dimension_switches_to_per_item():
+    built = {"measures": ["v.avg_score"],
+             "filters": [{"member": "v.category", "operator": "equals", "values": ["electronics"]}]}
+    out = await _call({"measure": "v.avg_score", "filters": built["filters"]}, built)
+    assert out["per"] == "items" and "v.category" in out["why_per"]
+    assert out["tree"]["split_by"] == "v.delay"

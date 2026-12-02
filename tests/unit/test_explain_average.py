@@ -2,6 +2,7 @@
 the library faked (reviews → orders → items → products, like us_ecom)."""
 import json
 import random
+import sys
 
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -69,6 +70,9 @@ async def fake_run(q):
         if any(f["member"].endswith("sample_bucket") and o["bucket"] >= int(f["values"][0])
                for f in q.get("filters", []) if f.get("operator") == "lt"):
             continue
+        if any(td.get("dateRange") and not (td["dateRange"][0][:4] <= o["year"] <= td["dateRange"][1][:4])
+               for td in tds):
+            continue
         rows = [dict(o, category=c) for c in o["items"]] if per_item else [o]
         for r in rows:
             key = []
@@ -76,14 +80,15 @@ async def fake_run(q):
                 key.append({"v.score": r["score"], "v.delay": r["delay"], "v.state": r["state"],
                             "v.category": r.get("category")}[d])
             for td in tds:
-                key.append(f"{r['year']}-01-01T00:00:00.000")
+                if td.get("granularity"):
+                    key.append(f"{r['year']}-01-01T00:00:00.000")
             g = groups.setdefault(tuple(key), [0, 0])
             g[0] += 1
             g[1] += r["score"]
     out = []
     for key, (n, s) in groups.items():
         row = dict(zip(dims, key))
-        for td, v in zip(tds, key[len(dims):]):
+        for td, v in zip([t for t in tds if t.get("granularity")], key[len(dims):]):
             row[f"{td['dimension']}.{td.get('granularity')}"] = v
         row["v.item_count" if per_item else "v.review_count"] = n
         if "v.avg_score" in q["measures"]:
@@ -101,7 +106,9 @@ def fakes(monkeypatch):
 
     async def load(client, q):
         q = {**q, "time_dimensions": q.pop("timeDimensions", [])}
-        return {"data": await fake_run(q)}
+        echo = [{**td, "dateRange": [f"{d}T00:00:00.000" for d in td["dateRange"]]}
+                for td in q["time_dimensions"] if isinstance(td.get("dateRange"), list)]
+        return {"data": await fake_run(q), "query": {"timeDimensions": echo}}
 
     async def context(client, measure, view_meta):
         return None, None
@@ -220,3 +227,47 @@ async def test_a_filter_on_a_per_item_dimension_switches_to_per_item():
     out = await _call({"measure": "v.avg_score", "filters": built["filters"]}, built)
     assert out["per"] == "items" and "v.category" in out["why_per"]
     assert out["tree"]["split_by"] == "v.delay"
+
+
+
+async def test_an_average_over_time_is_split_into_mix_and_rate(monkeypatch):
+    # 2024 has far more late deliveries than 2023; late and on-time orders rate the same in
+    # both years, so the drop is all make-up (more late orders), none within-member
+    random.seed(5)
+    data = []
+    for year, late_share in (("2023", 0.1), ("2024", 0.6)):
+        for i in range(3000):
+            delay = "late" if random.random() < late_share else "on_time"
+            data.append({"delay": delay, "state": random.choice(["SP", "RJ"]), "bucket": i % 100,
+                         "score": random.choice([1, 2, 3, 4] if delay == "late" else [4, 5]),
+                         "year": year, "items": ["home"]})
+    monkeypatch.setattr(sys.modules[__name__], "ORDERS", data)
+    built = {"measures": ["v.avg_score"], "time_dimensions": [{"dimension": "v.created"}]}
+    history = [HumanMessage(content="why did the average rating drop in 2024?"),
+               ToolMessage(content=json.dumps(built), name="build_query", tool_call_id="b1"),
+               AIMessage(content="", tool_calls=[{"id": "t1", "name": "explain_change", "args": {
+                   "measure": "v.avg_score", "time_dimension": "v.created",
+                   "period": ["2024-01-01", "2024-12-31"],
+                   "compare_period": ["2023-01-01", "2023-12-31"]}}])]
+    msg = (await ToolNode([agent.explain_change]).ainvoke({"messages": history}))["messages"][-1]
+    out = json.loads(msg.content)
+    assert out["avg_after"] < out["avg_before"] and out["per"] == "reviews"
+    top = out["drivers"][0]
+    assert top["dimension"] == "v.delay" and top["explained_by_make_up"] > 0.9
+    assert "where, not why" in out["instruction"]
+
+
+
+async def test_an_average_that_barely_moved_is_not_broken_down(monkeypatch):
+    random.seed(6)
+    data = [{"delay": "on_time", "state": "SP", "bucket": i % 100, "score": 4 + i % 2,   # same both years
+             "year": y, "items": ["home"]} for y in ("2023", "2024") for i in range(3000)]
+    monkeypatch.setattr(sys.modules[__name__], "ORDERS", data)
+    built = {"measures": ["v.avg_score"], "time_dimensions": [{"dimension": "v.created"}]}
+    history = [HumanMessage(content="did the rating change in 2024?"),
+               ToolMessage(content=json.dumps(built), name="build_query", tool_call_id="b1"),
+               AIMessage(content="", tool_calls=[{"id": "t1", "name": "explain_change", "args": {
+                   "measure": "v.avg_score", "time_dimension": "v.created",
+                   "period": ["2024-01-01", "2024-12-31"]}}])]
+    out = json.loads((await ToolNode([agent.explain_change]).ainvoke({"messages": history}))["messages"][-1].content)
+    assert "barely moved" in out["note"] and "drivers" not in out

@@ -473,7 +473,7 @@ def make_up(cells: Cells, compare_dim: str, segment: list, others: Optional[list
             candidates: list[str]) -> dict:
     """Split the gap between the segment's average and the others' into make-up (the
     segment has more of some members) and within-member differences, per candidate —
-    the symmetric Kitagawa split, as in drill.rank_average_gap, but on cells."""
+    the symmetric Kitagawa split (see the drill.py notes on averages)."""
     ci = cells.dims.index(compare_dim)
     seg = {str(v) for v in segment}
     oth = {str(v) for v in others} if others else None

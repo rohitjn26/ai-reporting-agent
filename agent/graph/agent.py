@@ -853,17 +853,8 @@ async def explain_change(
             else:
                 previous, basis = drill.default_compare(current)
             if drill.weight_measure(measure, view_meta):   # an average: make-up vs within-member
-                gap = await drill.rank_average_gap(
-                    scope, view_meta, run, a_scope=drill._with_range(scope, time_dimension, previous),
-                    b_scope=drill._with_range(scope, time_dimension, current),
-                    distances=distances, stats=col_stats)
-                if not gap.rows_a or not gap.rows_b:
-                    return json.dumps({"error": await _empty_period_note(
-                        measure, time_dimension, filters, previous if not gap.rows_a else current)})
-                return json.dumps({"period": current, "compare_period": previous,
-                                   "compare_basis": basis, "compare_note": compare_note,
-                                   **_gap_out(gap, "before", "after"),
-                                   "instruction": _DATA_ONLY},
+                return json.dumps(await _average_change(run, view_meta, col_stats, measure, time_dimension,
+                                                        filters, current, previous, basis, compare_note),
                                   default=str)
             report, inside = await _change_on_cells(run, view_meta, col_stats, measure, time_dimension,
                                                     filters, current, previous)
@@ -926,26 +917,57 @@ _DATA_ONLY = ("Report only these numbers: which segments changed or differ, by h
               "'could be', 'suggests'); the data shows where, not why.")
 
 
+def _period_keys(d):
+    """make_up speaks of segment / others; for a change over time that's after / before."""
+    if isinstance(d, dict):
+        return {k.replace("segment", "after").replace("others", "before"): _period_keys(v) for k, v in d.items()}
+    if isinstance(d, list):
+        return [_period_keys(x) for x in d]
+    return _r3(d) if isinstance(d, float) else d
+
+
+async def _average_change(run, view_meta, stats, measure, time_dimension, filters, current, previous,
+                          basis, compare_note) -> dict:
+    """explain_change for an average, on cells: one cells query per period (rows tagged
+    before / after), then the same mix-vs-rate split explain_average uses for a group vs the
+    rest — here the group is the later period — plus the driver tree inside it."""
+    got = await _tree_inputs(run, view_meta, stats, measure, filters, None, None,
+                             periods=(previous, current), period_dim=time_dimension)
+    if isinstance(got, dict):
+        return got
+    cells, cands, ordered, skipped, sample, why_per = got
+    echoes = tree.restating(cells, cands)
+    cands = [c for c in cands if c not in echoes]
+    gap = tree.make_up(cells, PERIOD_KEY, ["after"], ["before"], cands)
+    if not gap["rows_others"] or not gap["rows_segment"]:
+        return {"error": await _empty_period_note(measure, time_dimension, filters,
+                                                  previous if not gap["rows_others"] else current)}
+    eff = tree.min_effect(cells.stat())
+    if abs(gap["gap"]) < eff:   # nothing moved: a breakdown would only describe noise
+        return {"period": current, "compare_period": previous, "compare_basis": basis,
+                "compare_note": compare_note, "per": cells.per, "measure": measure,
+                "avg_before": _r3(gap["avg_others"]), "avg_after": _r3(gap["avg_segment"]),
+                "gap": _r3(gap["gap"]), "minimum_effect": _r3(eff),
+                "note": (f"The average barely moved ({gap['gap']:+.3f}, under the minimum effect of "
+                         f"{eff:.3f}): say it stayed about the same. Don't break the change down."),
+                "instruction": _DATA_ONLY}
+    pi = cells.dims.index(PERIOD_KEY)
+    after = tree.Cells(cells.dims, [(k, st) for k, st in cells.rows if k[pi] == "after"],
+                       cells.rating, cells.per, 0, cells.grain)
+    out = {"period": current, "compare_period": previous, "compare_basis": basis,
+           "compare_note": compare_note, "per": cells.per, "measure": measure, "minimum_effect": _r3(eff),
+           "pct_change": _round((gap["avg_segment"] / gap["avg_others"] - 1) * 100) if gap["avg_others"] else None,
+           "after_vs_before": _ratio(gap["avg_segment"], gap["avg_others"]),
+           **_period_keys({k: v for k, v in gap.items() if k != "by_dimension"}),
+           "drivers": _period_keys([{**d, "members": d["members"][:3]} for d in gap["by_dimension"][:3]]),
+           "tree_in_period": tree.grow(after, cands, ordered).to_dict(),
+           "left_out": {**echoes, **skipped} or None, "sample": sample, "why_per": why_per,
+           "instruction": _DATA_ONLY}
+    return {k: v for k, v in out.items() if v not in (None, [], {})}
+
+
 def _r3(x):
     return round(x, 3) if isinstance(x, float) else x
-
-
-def _gap_out(rep: drill.GapReport, a: str, b: str, dims: int = 3, members: int = 5) -> dict:
-    """The top of a GapReport for the model; `a` / `b` name the two groups."""
-    out = {
-        "measure": rep.measure, f"avg_{a}": _r3(rep.avg_a), f"avg_{b}": _r3(rep.avg_b),
-        "gap": _r3(rep.gap), "rows": {a: rep.rows_a, b: rep.rows_b},
-        "drivers": [{
-            "dimension": g.candidate.member,
-            "explained_by_make_up": _r3(g.score),
-            "make_up_part": _r3(g.mix), "within_member_part": _r3(g.rate),
-            "members": [{"value": m.value, f"avg_{a}": _r3(m.avg_a), f"avg_{b}": _r3(m.avg_b),
-                         f"rows_{a}": m.rows_a, f"rows_{b}": m.rows_b, "part_of_gap": _r3(m.mix + m.rate)}
-                        for m in g.members[:members]],
-        } for g in rep.rankings[:dims]],
-        "note": rep.note, "skipped": rep.skipped or None,
-    }
-    return {k: v for k, v in out.items() if v not in (None, [])}
 
 
 # Engine queries run at once: each is a GROUP BY over the whole view, and ~50 in
@@ -1100,7 +1122,11 @@ async def _change_on_cells(run, view_meta, stats, measure: str, time_dimension: 
     return report, inside
 
 
-async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_item):
+PERIOD_KEY = "__period"   # cell key for "before" / "after" when explaining a change over time
+
+
+async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_item,
+                       periods: tuple[list, list] | None = None, period_dim: str | None = None):
     """Everything explain_average fetches: (cells, candidates, ordered dims, notes) or an
     error dict. One cells query (cached), plus a couple of small ones to size it."""
     view = measure.split(".")[0]
@@ -1164,7 +1190,9 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
     tds = [d for d in dims_meta.values() if d.get("type") == "time" and drill._source_cube(d) in safe
            and d["name"].startswith(view + ".")]
     tds.sort(key=lambda d: (drill._source_cube(d) != mcube, drill._source_cube(d) != start))
-    if tds:
+    if periods:   # explaining a change: the two periods take the time slot
+        n_buckets = 2
+    elif tds:
         time_dim = tds[0]["name"]
         years = await run({"measures": [weight], "filters": filters,
                            "time_dimensions": [{"dimension": time_dim, "granularity": "year"}]})
@@ -1180,7 +1208,24 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
 
     # big tables: a reproducible random share of rows, through the grain's sample bucket
     value_set = [{"member": value, "operator": "set"}] if value and rating else []
-    all_rows = sum(drill._num(r.get(weight)) for r in await run(
+    # each query once, or once per period (rows tagged before / after) for a change
+    def per_period(q: dict) -> list[tuple[str | None, dict]]:
+        if not periods:
+            return [(None, q)]
+        return [(label, {**q, "time_dimensions": [{"dimension": period_dim, "dateRange": p}]})
+                for label, p in (("before", periods[0]), ("after", periods[1]))]
+
+    async def rows_of(q: dict) -> list[dict]:
+        out = []
+        for label, pq in per_period(q):
+            got = await run(pq)
+            if label:
+                for r in got:
+                    r[PERIOD_KEY] = label
+            out += got
+        return out
+
+    all_rows = sum(drill._num(r.get(weight)) for r in await rows_of(
         {"measures": [weight], "filters": filters + value_set}))
     share = tree.sample_share(all_rows)
     bucket = next((d["name"] for d in dims_meta.values() if d.get("aliasMember") == f"{start}.sample_bucket"), None)
@@ -1194,7 +1239,8 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
              "filters": filters + sample, "limit": tree.CELL_LIMIT}
         if time_dim:
             q["time_dimensions"] = [{"dimension": time_dim, "granularity": gran}]
-        key = (view, measure, per, json.dumps(filters + sample, sort_keys=True), tuple(dims), time_dim, gran)
+        key = (view, measure, per, json.dumps(filters + sample, sort_keys=True), tuple(dims), time_dim, gran,
+               json.dumps(periods))
         cells = tree.cache_get(key)
         if cells is None:
             if await _plan_error(q):   # a broken field would sink the whole query: find and drop it
@@ -1205,16 +1251,16 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
                     picked.remove(c)
                     skipped[c] = f"its SQL fails: {e[:120]}"
                 continue
-            rows = await run(q)
-            if len(rows) >= tree.CELL_LIMIT and picked:
+            rows = await rows_of(q)
+            if len(rows) >= tree.CELL_LIMIT * (2 if periods else 1) and picked:
                 skipped[picked.pop()] = "left out: too many combinations"
                 continue
             tkey = f"{time_dim}.{gran}" if time_dim else None
             if tkey:
                 for row in rows:
                     row[tkey] = _time_label(row.get(tkey) or row.get(time_dim), gran)
-            key_dims = [d for d in dims if d != value] + ([tkey] if tkey else [])
-            total = all_rows if not sample else sum(drill._num(r.get(weight)) for r in await run(
+            key_dims = [d for d in dims if d != value] + ([tkey] if tkey else []) + ([PERIOD_KEY] if periods else [])
+            total = all_rows if not sample else sum(drill._num(r.get(weight)) for r in await rows_of(
                 {"measures": [weight], "filters": filters + value_set + sample}))
             cells = tree.Cells(key_dims, tree.cells_from_rows(rows, key_dims, weight, value if rating else None,
                                                               measure, spread),

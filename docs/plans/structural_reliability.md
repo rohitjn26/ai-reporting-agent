@@ -1,0 +1,120 @@
+# Plan: structural reliability — stop patching, fix the cause
+
+Status: draft for review (2026-12-08). Nothing built yet.
+
+## Why
+
+Recent live chats each turned up a new way for the agent to be wrong, and each fix added a
+check for that one shape. The failures share one cause: **the model writes free-form specs
+and numbers that code then trusts.**
+
+| Failure (traced chats) | What the model wrote freely |
+|---|---|
+| `{"gt": 1}` turned into the text `"{'gt': 1}"` → Postgres error | a filter's shape |
+| "November 2024 to December 2024" read as Nov 1 – Dec 1 | a date range as text |
+| invented Aug–Oct comparison → "+3.35%" instead of +156% | a comparison window |
+| "more than 4×" when it was 2.7× | arithmetic |
+| 24 split-payment percentages, most invented (real ≈ 15% flat, chart said 19.5% in Nov–Dec) | **chart numbers** |
+| "likely due to weight or expedited shipping" | explanations |
+
+Patching shape by shape has two costs: the system prompt keeps growing (≈2,400 words now)
+and contradicts itself — an old "derive ratios yourself" section caused the invented
+percentages — and nothing measures whether a change made things better or worse.
+
+## Principle
+
+**The model chooses; code computes.** The model picks fields, tools and transforms from
+closed lists. It never types a number that reaches the user, and every spec it writes
+has a type that rejects anything ambiguous.
+
+## Workstreams
+
+### 1. Regression suite from real failures (first — so every later step is measured)
+
+- `evals/regressions/cases.jsonl`: one case per traced failure, each a short conversation
+  (1–3 user messages) plus deterministic checks on the resulting trace — no LLM grader:
+  - `tool_called` / `tool_not_called` (e.g. "why" must call explain_change)
+  - `args_match` (e.g. dateRange is two ISO dates; no comparison period unless asked)
+  - `no_typed_chart_data` (create_chart got a result_id, not labels/datasets)
+  - `numbers_match_truth`: numbers in the final answer within tolerance of a SQL query run
+    directly on the database (e.g. split-payment share ≈ 15%)
+  - `no_phrases`: no "likely", "due to", "could be", "suggests"
+  - `stays_on_view`
+- Runner `evals/regressions/run.py`: replays each case through the real agent (Haiku),
+  grades, prints a pass/fail table and the failing check.
+- Starting cases (≈12): freight last 2 years; monthly freight; Nov–Dec drivers; last 2
+  months (empty → data span); split payment share by month; electronics vs the rest;
+  why toys rate highest; items per order follow-up (stays on view); review response time
+  (missing field → offer to add); average rating change 2025 vs 2024 ("barely moved");
+  a filter with `>`; a named-month period.
+- Cost: ≈12 cases × ~5 model calls → well under $1 per run. Run only on request.
+
+### 2. Typed query specs (removes whole bug classes at the source)
+
+- `CubeQuery.filters`: `list[Filter | FilterGroup]` with
+  `Filter = {member: str, operator: Literal[equals, notEquals, gt, gte, lt, lte, contains,
+  notContains, set, notSet], values: list[str]}` and `FilterGroup = {and|or: list[...]}`.
+- `TimeDimension.dateRange`: `tuple[ISODate, ISODate] | RelativeRange`, where
+  `RelativeRange` is a string matching only the forms Cube reads reliably
+  (last N days/weeks/months/quarters/years, this/last week/month/quarter/year, today,
+  yesterday).
+- `CubeQuery.missing`: list, with a validator that also accepts a single string.
+- The same types for explain_change's `period` / `compare_period` and explain_average's
+  `filters`.
+- How it's enforced: the types go into the JSON schema the model is given (guides it) and
+  are validated on parse (rejects what slips through → the existing one repair). Not
+  grammar-constrained decoding — but a bad shape can no longer reach Cube or Postgres.
+- Deleted: `normalize_filters`, the time-filter rule, `bad_date_range` as a separate check
+  (it becomes the type).
+
+### 3. Numbers only from code
+
+- `create_chart` takes **only** `result_id` + mapping + optional declarative transforms:
+  - `share`: a part as % of a total, per label (split payments ÷ all orders, by month)
+  - `ratio` / `difference` between two measures or two members
+  - The labels / datasets / columns / rows parameters are removed — there is no way to
+    type numbers into a chart.
+- Every chart and every big query result returns a code-computed summary the model can
+  quote: min, max (with their labels), first, last, total, change first→last. Results over
+  100 rows already hide rows from the model; this gives it real numbers to describe
+  instead of a temptation to fill gaps.
+- Prompt: one line — "quote numbers from results; never compute or type them".
+
+### 4. Missing metrics become measures
+
+- When a ratio / share / rate is missing (build_query's `missing`), the agent offers to add
+  it as a **rate**: the average of a per-row 0/1 condition (split payment = order has >1
+  payment). Rates work in every chart and in explain_average / explain_change.
+- The edit flow gets a "rate" kind: condition in, `avg(CASE WHEN … THEN 1 ELSE 0 END)` out,
+  SQL checked against the table as today.
+- The old "derive the result yourself, then offer to save it" section is deleted. One-off
+  ratios use `share` (workstream 3) instead.
+
+### 5. System prompt rewrite
+
+- From ≈2,400 words of accumulated rules to a short structure:
+  1. role and the principle ("the model chooses; code computes")
+  2. five or six hard rules (build_query first; numbers only from results; data only, no
+     why; ask before writing to the schema; …)
+  3. a routing table: question type → tool
+  4. tool-specific guidance moves into each tool's description, next to the tool
+- Accept only if the regression suite (1) passes at least as well as before.
+
+## Order
+
+1. Regression suite, run once on today's main → the baseline.
+2. Typed specs (2) and numbers only from code (3), each followed by a suite run.
+3. Missing metrics as measures (4).
+4. Prompt rewrite (5), accepted only on an equal-or-better suite run.
+
+## Success criteria
+
+- The regression suite passes, and each later change shows its effect on it.
+- No code path lets the model put a number of its own on a chart.
+- Malformed filters and ambiguous dates are rejected by type, not by special-case checks.
+- System prompt under ~1,000 words with no contradictory sections.
+
+## Open questions
+
+1. Suite runs cost a little (< $1 each). Run after every workstream, or only before merges?
+2. Prompt rewrite: one PR, or section by section with a suite run each?

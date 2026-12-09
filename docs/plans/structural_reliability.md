@@ -90,15 +90,42 @@ has a type that rejects anything ambiguous.
 - The old "derive the result yourself, then offer to save it" section is deleted. One-off
   ratios use `share` (workstream 3) instead.
 
-### 5. System prompt rewrite
+### 5. System prompt rewrite — core prompt + skills
 
-- From ≈2,400 words of accumulated rules to a short structure:
-  1. role and the principle ("the model chooses; code computes")
-  2. five or six hard rules (build_query first; numbers only from results; data only, no
-     why; ask before writing to the schema; …)
-  3. a routing table: question type → tool
-  4. tool-specific guidance moves into each tool's description, next to the tool
-- Accept only if the regression suite (1) passes at least as well as before.
+The always-on prompt shrinks to the essentials; everything situational moves into
+**skills**: short instruction files loaded only when relevant (the progressive-disclosure
+idea behind Agent Skills, built into our own harness — Anthropic's native Skills run in
+its code-execution sandbox, which can't reach our local Cube/Postgres and doesn't fit the
+LangChain harness).
+
+**Core prompt** (target 500–800 words, always loaded):
+1. role and the principle ("the model chooses; code computes")
+2. five or six hard rules (build_query first; numbers only from results; data only, no
+   why; ask before writing to the schema; …)
+3. a routing table: question type → tool
+
+**Skills** (`agent/skills/*.md`, one job each):
+
+| Skill | Attached when | Contains |
+|---|---|---|
+| explain-why | first explain_change / explain_average call | which tool for which "why", narrating a tree or comparison, data-only rules, comparison rules |
+| charts | create_chart | chart types, mappings, share / ratio transforms, describing a series |
+| config-edit | edit_cube_config / preview / commit | preview → confirm → commit, rate measures, rollback |
+| dashboards | save_graph / create_dashboard | saving and layout rules |
+| dataset glossary | a view is chosen (build_query's `_view`) | that dataset's business terms ("split payment = order with >1 payment", what "VIP" means, units, caveats) |
+
+**Who loads a skill: the harness, not the model.** Code attaches the skill text to the
+triggering tool's result the first time in a conversation (once per skill per thread), so
+it sits right where the model is working and never depends on the model remembering to
+ask. A `load_skill(name)` tool can be added later for skills without a clear trigger.
+
+**Dataset glossaries** are plain files per dataset (`datasets/<name>.glossary.md`, next to
+the publish manifest), editable by the user; nothing dataset-specific lives in code or the
+core prompt. When a glossary defines a metric that isn't a measure yet, that's a prompt to
+add it as one (workstream 4).
+
+Accept the rewrite only if the regression suite (1) passes at least as well as before;
+also compare tokens per turn before / after.
 
 ## Order
 
@@ -112,9 +139,12 @@ has a type that rejects anything ambiguous.
 - The regression suite passes, and each later change shows its effect on it.
 - No code path lets the model put a number of its own on a chart.
 - Malformed filters and ambiguous dates are rejected by type, not by special-case checks.
-- System prompt under ~1,000 words with no contradictory sections.
+- Core prompt under ~800 words with no contradictory sections; situational guidance lives
+  in skills attached by the harness; dataset terms live in per-dataset glossaries.
 
 ## Open questions
 
 1. Suite runs cost a little (< $1 each). Run after every workstream, or only before merges?
-2. Prompt rewrite: one PR, or section by section with a suite run each?
+2. Prompt rewrite: one PR, or skill by skill with a suite run each?
+3. Glossaries: start with one written by hand for us_ecom, or draft them automatically at
+   publish (from column names / descriptions) for the user to edit?

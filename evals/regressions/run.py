@@ -29,6 +29,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "agent"))
 sys.path.insert(0, str(HERE))
 os.environ.setdefault("CHART_OPEN_BROWSER", "false")
+os.environ.setdefault("AGENT_VIEW_SCOPE", "regress_view")   # only the test dataset, whatever else is loaded
 
 import checks  # noqa: E402
 
@@ -68,7 +69,9 @@ async def replay(agent, case: dict) -> tuple[list[dict], float, float]:
             if ev["event"] == "on_chat_model_end":
                 out = ev["data"].get("output")
                 meta = getattr(out, "response_metadata", None) or {}
-                cost.add(meta.get("model") or meta.get("model_name") or "", getattr(out, "usage_metadata", None))
+                cost.add(meta.get("model") or meta.get("model_name")
+                         or (ev.get("metadata") or {}).get("ls_model_name", ""),
+                         getattr(out, "usage_metadata", None))
         new = (await agent.aget_state(config)).values.get("messages", [])[before:]
         outputs = {m.tool_call_id: _text(m.content) for m in new if isinstance(m, ToolMessage)}
         calls = [{"name": tc["name"], "args": tc.get("args") or {}, "output": outputs.get(tc["id"], "")}

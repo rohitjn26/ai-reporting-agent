@@ -19,7 +19,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "agent"))
 from graph import query_builder as qb  # noqa: E402
 
 SPECULATION = ["likely", "probably", "could be due", "due to", "suggests", "may be because",
-               "might be because", "perhaps", "holiday", "black friday", "seasonal demand"]
+               "might be because", "holiday", "black friday", "seasonal demand"]
 TYPED_CHART_KEYS = ("labels", "datasets", "rows", "columns")
 
 

@@ -188,3 +188,10 @@ def test_build_query_stops_on_schema_compile_error(monkeypatch):
 def test_build_query_stops_when_cube_unreachable(monkeypatch):
     out = _build_with_meta_error(monkeypatch, httpx.ConnectError("connection refused"))
     assert out["_cube_unavailable"].startswith("Cube is unreachable (ConnectError")
+
+
+def test_view_scope_hides_other_views(monkeypatch):
+    monkeypatch.setattr(agent, "VIEW_SCOPE", {"regress_view"})
+    assert agent.in_scope("regress_view") and not agent.in_scope("us_ecom_customers_view")
+    monkeypatch.setattr(agent, "VIEW_SCOPE", set())
+    assert agent.in_scope("anything")

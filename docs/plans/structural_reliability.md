@@ -112,17 +112,18 @@ LangChain harness).
 | charts | create_chart | chart types, mappings, share / ratio transforms, describing a series |
 | config-edit | edit_cube_config / preview / commit | preview → confirm → commit, rate measures, rollback |
 | dashboards | save_graph / create_dashboard | saving and layout rules |
-| dataset glossary | a view is chosen (build_query's `_view`) | that dataset's business terms ("split payment = order with >1 payment", what "VIP" means, units, caveats) |
 
 **Who loads a skill: the harness, not the model.** Code attaches the skill text to the
 triggering tool's result the first time in a conversation (once per skill per thread), so
 it sits right where the model is working and never depends on the model remembering to
 ask. A `load_skill(name)` tool can be added later for skills without a clear trigger.
 
-**Dataset glossaries** are plain files per dataset (`datasets/<name>.glossary.md`, next to
-the publish manifest), editable by the user; nothing dataset-specific lives in code or the
-core prompt. When a glossary defines a metric that isn't a measure yet, that's a prompt to
-add it as one (workstream 4).
+**No per-dataset glossaries.** What a field means already reaches the agent through the
+semantic layer's descriptions (build_query reads them); computable business terms become
+measures (workstream 4); data facts (span, grain, double counting) are reported by the tools
+when they matter; query corrections are reused through 👍/👎 feedback. The one gap — stated
+preferences like "ignore cancelled orders" — hasn't caused a traced failure; add a small
+"saved preferences" feature only if traces show the need.
 
 Accept the rewrite only if the regression suite (1) passes at least as well as before;
 also compare tokens per turn before / after.
@@ -140,11 +141,9 @@ also compare tokens per turn before / after.
 - No code path lets the model put a number of its own on a chart.
 - Malformed filters and ambiguous dates are rejected by type, not by special-case checks.
 - Core prompt under ~800 words with no contradictory sections; situational guidance lives
-  in skills attached by the harness; dataset terms live in per-dataset glossaries.
+  in skills attached by the harness.
 
 ## Open questions
 
 1. Suite runs cost a little (< $1 each). Run after every workstream, or only before merges?
 2. Prompt rewrite: one PR, or skill by skill with a suite run each?
-3. Glossaries: start with one written by hand for us_ecom, or draft them automatically at
-   publish (from column names / descriptions) for the user to edit?

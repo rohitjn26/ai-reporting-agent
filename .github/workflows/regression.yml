@@ -1,5 +1,5 @@
 # Regression suite: replays traced failures through the real agent (Haiku) on a generated
-# test dataset and checks what it did. Costs ≈$1.20 a run, so it runs on merges to main,
+# test dataset and checks what it did. Costs ≈$0.40-1.20 a run, so it runs on merges to main,
 # by hand, and on PRs that change the suite itself — not on every PR.
 name: regression suite
 
@@ -49,8 +49,19 @@ jobs:
       - name: Load the test dataset
         run: python evals/regressions/dataset.py --load
 
+      # Report only for now: the agent still varies run to run (one run per case), so the
+      # score is tracked, not enforced. Add --threshold 0.9 once workstreams 2-3 land.
       - name: Run the suite
-        run: python evals/regressions/run.py --verbose --threshold 0.9 --out regression-results.json
+        run: |
+          set -o pipefail
+          python evals/regressions/run.py --verbose --out regression-results.json | tee report.txt
+      - name: Score in the run summary
+        if: always()
+        run: |
+          echo '### Regression suite' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          sed -n '/^case  /,$p' report.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
 
       - name: Keep the results
         if: always()

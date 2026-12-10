@@ -1,0 +1,76 @@
+# Regression suite: replays traced failures through the real agent (Haiku) on a generated
+# test dataset and checks what it did. Costs ≈$0.40-1.20 a run, so it runs on merges to main,
+# by hand, and on PRs that change the suite itself — not on every PR.
+name: regression suite
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "evals/regressions/**"
+      - ".github/workflows/regression.yml"
+
+concurrency:
+  group: regression-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  COMPOSE_PROJECT_NAME: reporting-agent   # cube-mcp restarts the container "reporting-agent-cube-1"
+  ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            agent/requirements.txt
+            requirements-dev.txt
+      - name: Install
+        run: pip install -r agent/requirements.txt -r requirements-dev.txt
+
+      - name: Start the stack
+        run: docker compose up -d --build
+      - name: Wait for the services
+        run: |
+          for url in http://localhost:3001/health http://localhost:5001/health http://localhost:5002/health; do
+            for i in $(seq 1 90); do curl -sf "$url" >/dev/null && break; sleep 5; done
+            curl -sf "$url" >/dev/null || { echo "not up: $url"; docker compose logs --tail 50; exit 1; }
+          done
+          for i in $(seq 1 90); do curl -sf -H "Authorization: Bearer local-dev-secret" http://localhost:4000/cubejs-api/v1/meta >/dev/null && break; sleep 5; done
+
+      - name: Load the test dataset
+        run: python evals/regressions/dataset.py --load
+
+      # Report only for now: the agent still varies run to run (one run per case), so the
+      # score is tracked, not enforced. Add --threshold 0.9 once workstreams 2-3 land.
+      - name: Run the suite
+        run: |
+          set -o pipefail
+          python evals/regressions/run.py --verbose --out regression-results.json | tee report.txt
+      - name: Score in the run summary
+        if: always()
+        run: |
+          echo '### Regression suite' >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          sed -n '/^case  /,$p' report.txt >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-results
+          path: regression-results.json
+          if-no-files-found: ignore
+
+      - name: Stack logs on failure
+        if: failure()
+        run: docker compose logs --tail 80

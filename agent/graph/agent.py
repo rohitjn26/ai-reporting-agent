@@ -463,7 +463,18 @@ async def _fetch_cube_metadata() -> tuple[list[dict], list[dict]]:
         resp.raise_for_status()
         entries = resp.json().get("cubes", [])
     hidden = lambda c: c.get("isVisible", c.get("public", True)) is False
-    return [c for c in entries if not hidden(c)], [c for c in entries if hidden(c)]
+    views = [c for c in entries if not hidden(c) and in_scope(c["name"])]
+    return views, [c for c in entries if hidden(c)]
+
+
+# shortcut: views this agent may use, from an env var (the regression suite pins it to its
+# test view). The real version comes from the user's credentials via Cube's security
+# context (see the dataset-ACL direction); replace this when users get per-dataset access.
+VIEW_SCOPE = {v.strip() for v in os.environ.get("AGENT_VIEW_SCOPE", "").split(",") if v.strip()}
+
+
+def in_scope(view: str) -> bool:
+    return not VIEW_SCOPE or view in VIEW_SCOPE
 
 
 def _cube_error_text(e: Exception) -> str:
@@ -1010,7 +1021,9 @@ async def _on_engine(measure: str, work):
             return {"error": f"Cube rejected the query: {e}"}
 
 
-def _time_label(value: Any, granularity: str) -> str:
+def _time_label(value: Any, granularity: str) -> str | None:
+    if value is None:   # a row with no date (e.g. an item whose order has no review)
+        return None
     v = str(value)
     if granularity == "year":
         return v[:4]
@@ -1471,7 +1484,19 @@ def gated_cube_metadata(mcp_get_metadata):
                      "config_edit" (you are adding or changing a cube field)
             view:    optional view name for its fields
         """
-        return _tool_output_text(await mcp_get_metadata.ainvoke({"view": view}))
+        if view and not in_scope(view):
+            return f"No view named '{view}'."
+        text = _tool_output_text(await mcp_get_metadata.ainvoke({"view": view}))
+        if view or not VIEW_SCOPE:
+            return text
+        # the catalog lists every view, each with an indented description line: keep in-scope ones
+        keep, out = True, []
+        for line in text.splitlines():
+            if line.startswith("  ") and not line.startswith("      "):
+                keep = in_scope(line.strip().split()[0])
+            if keep or not line.startswith("  "):
+                out.append(line)
+        return "\n".join(out)
 
     return get_cube_metadata
 

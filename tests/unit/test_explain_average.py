@@ -271,3 +271,9 @@ async def test_an_average_that_barely_moved_is_not_broken_down(monkeypatch):
                    "period": ["2024-01-01", "2024-12-31"]}}])]
     out = json.loads((await ToolNode([agent.explain_change]).ainvoke({"messages": history}))["messages"][-1].content)
     assert "barely moved" in out["note"] and "drivers" not in out
+
+
+
+def test_a_row_without_a_date_gets_no_time_label():
+    assert agent._time_label(None, "quarter") is None
+    assert agent._time_label("2025-08-01T00:00:00.000", "quarter") == "2025-Q3"

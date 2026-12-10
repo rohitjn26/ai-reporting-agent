@@ -5,6 +5,7 @@ name: unit tests
 
 on:
   push:
+    branches: [main]   # after a merge; branch pushes are covered by their pull request
   pull_request:
 
 jobs:

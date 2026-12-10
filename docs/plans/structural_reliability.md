@@ -56,10 +56,12 @@ has a type that rejects anything ambiguous.
   1. Unit tests already run in GitHub Actions on every push / PR (`.github/workflows/
      unit-tests.yml`, branch `ci/unit-tests`) — free, deterministic.
   2. The regression suite runs **locally** first, until its checks are stable.
-  3. Then it moves to GitHub Actions, triggered by hand ("Run workflow") or by a PR label —
-     never on every push: it builds the Docker stack, loads the test dataset, uses the
+  3. Then it moves to GitHub Actions and runs **on every merge to main** (and by hand via
+     "Run workflow"): it builds the Docker stack, loads the test dataset, uses the
      Anthropic key from a repository secret, and runs each case 2–3 times with a pass
-     threshold so one off answer doesn't fail the build.
+     threshold so one off answer doesn't fail the run. Cost: under $1 per merge. A failure
+     after a merge flags the regression straight away; to block bad changes *before*
+     merging, the same workflow can also run on a PR label.
 
 ### 2. Typed query specs (removes whole bug classes at the source)
 
@@ -157,5 +159,5 @@ also compare tokens per turn before / after.
 
 ## Open questions
 
-1. Suite runs cost a little (< $1 each). Run after every workstream, or only before merges?
+1. ~~Suite run frequency?~~ Decided: on every merge to main (< $1 each), and by hand.
 2. Prompt rewrite: one PR, or skill by skill with a suite run each?

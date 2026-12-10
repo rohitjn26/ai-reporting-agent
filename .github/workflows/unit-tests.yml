@@ -1,0 +1,26 @@
+# Unit tests on every push and pull request: Python only, no Docker stack, no data,
+# no API key — fast and free. The e2e tests (Docker) and the LLM regression suite run
+# separately (see docs/plans/structural_reliability.md).
+name: unit tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  unit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+          cache: pip
+          cache-dependency-path: |
+            agent/requirements.txt
+            requirements-dev.txt
+      - name: Install
+        run: pip install -r agent/requirements.txt -r requirements-dev.txt
+      - name: Unit tests
+        run: python -m pytest tests/unit -q

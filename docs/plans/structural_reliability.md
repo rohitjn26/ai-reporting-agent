@@ -48,6 +48,18 @@ has a type that rejects anything ambiguous.
   (missing field → offer to add); average rating change 2025 vs 2024 ("barely moved");
   a filter with `>`; a named-month period.
 - Cost: ≈12 cases × ~5 model calls → well under $1 per run. Run only on request.
+- **Test dataset:** a small generated dataset (≈50k rows, same shape as a typical
+  orders / items / payments / reviews model, made by a fixed-seed script committed to the
+  repo) so the checks don't depend on data that only exists on one laptop, and the
+  "numbers match the database" checks have known answers.
+- **Where it runs:**
+  1. Unit tests already run in GitHub Actions on every push / PR (`.github/workflows/
+     unit-tests.yml`, branch `ci/unit-tests`) — free, deterministic.
+  2. The regression suite runs **locally** first, until its checks are stable.
+  3. Then it moves to GitHub Actions, triggered by hand ("Run workflow") or by a PR label —
+     never on every push: it builds the Docker stack, loads the test dataset, uses the
+     Anthropic key from a repository secret, and runs each case 2–3 times with a pass
+     threshold so one off answer doesn't fail the build.
 
 ### 2. Typed query specs (removes whole bug classes at the source)
 

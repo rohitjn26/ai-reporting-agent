@@ -1,4 +1,5 @@
 anthropic==0.34.2
+pydantic==2.13.5   # 2.14 breaks langchain-core 0.3 (eval_type_backport) and mcp 1.9.4; same pin as mcp/
 langchain==0.3.7
 langchain-anthropic==0.2.4
 langchain-mcp-adapters==0.1.3

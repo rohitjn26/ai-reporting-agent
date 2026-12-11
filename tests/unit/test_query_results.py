@@ -122,10 +122,52 @@ def test_unknown_result_id_asks_for_a_rerun(rendered):
     assert "query_cube again" in out["error"] and not rendered
 
 
-def test_direct_values_still_work_for_derived_charts(rendered):
-    agent.create_chart.invoke({"chart_type": "pie", "labels": ["0-5", "6+"],
-                               "datasets": [{"label": "n", "data": [3, 4]}]})
-    assert rendered[0][1] == ["0-5", "6+"]
+def test_numbers_cannot_be_typed_into_a_chart():
+    assert not {"labels", "datasets", "columns", "rows"} & set(agent.create_chart.args)
+
+
+def _bar(**kw):
+    return json.loads(agent.create_chart.invoke({"chart_type": "bar", **kw,
+                                                 "mapping": {"label_dimension": "s.country",
+                                                             "series_measures": ["s.revenue"]}}))
+
+
+def test_share_of_two_results_is_computed_per_label(rendered):
+    part = json.loads(agent.compact_result(Q, _raw([{"s.country": "DE", "s.revenue": "15"},
+                                                    {"s.country": "FR", "s.revenue": "3"}])))["result_id"]
+    # the total lists the labels in another order and has one the part lacks
+    whole = json.loads(agent.compact_result(Q, _raw([{"s.country": "FR", "s.revenue": "0"},
+                                                     {"s.country": "DE", "s.revenue": "100"},
+                                                     {"s.country": "IT", "s.revenue": "9"}])))["result_id"]
+    out = _bar(result_id=part, op="share", other_result_id=whole)
+    _, labels, datasets, *_ = rendered[0]
+    assert labels == ["DE", "FR"] and datasets[0]["data"] == [15.0, None]   # ÷0 -> gap, not a number
+    assert datasets[0]["label"] == "Revenue as % of Revenue"
+    assert out["summary"][0]["max"] == {"label": "DE", "value": 15.0} and out["summary"][0]["points"] == 1
+
+
+def test_ratio_of_two_measures_in_one_result(rendered):
+    q = {**Q, "measures": ["s.revenue", "s.orders"]}
+    rid = json.loads(agent.compact_result(q, _raw([{"s.country": "DE", "s.revenue": "50", "s.orders": "4"}])))["result_id"]
+    agent.create_chart.invoke({"chart_type": "bar", "result_id": rid, "op": "ratio",
+                               "mapping": {"label_dimension": "s.country",
+                                           "series_measures": ["s.revenue", "s.orders"]}})
+    assert rendered[0][2][0]["data"] == [12.5]
+
+
+def test_op_errors_are_explained(rendered):
+    rid = json.loads(agent.compact_result(Q, _raw(_rows(3))))["result_id"]
+    assert "op must be" in _bar(result_id=rid, op="sum")["error"]
+    assert "two series_measures" in _bar(result_id=rid, op="ratio")["error"]
+    assert "query_cube again" in _bar(result_id=rid, op="share", other_result_id="r_gone")["error"]
+    assert not rendered
+
+
+def test_chart_summary_quotes_extremes_and_ends():
+    s = agent.chart_summary(["Jan", "Feb", "Mar"], [{"label": "x", "data": [5, None, 2]}])
+    assert s == [{"series": "x", "points": 2, "min": {"label": "Mar", "value": 2},
+                  "max": {"label": "Jan", "value": 5}, "first": {"label": "Jan", "value": 5},
+                  "last": {"label": "Mar", "value": 2}}]
 
 
 # ── get_cube_metadata: catalog first, one view on request ─────────────────────

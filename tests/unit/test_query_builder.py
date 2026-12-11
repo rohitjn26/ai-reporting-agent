@@ -294,7 +294,7 @@ def test_missing_written_as_one_string_is_accepted():
 def test_spec_problems_for_queries_passed_by_hand():
     assert qb.spec_problems({"filters": [{"member": "o.c", "operator": "equals", "values": ["DE"]}]}) == []
     probs = qb.spec_problems({"filters": [{"o.c": "DE"}],
-                              "time_dimensions": [{"dimension": "o.t", "dateRange": "November 2025"}]})
+                              "time_dimensions": [{"dimension": "o.t", "dateRange": "the 10 months before"}]})
     assert len(probs) == 2 and "explicit dates" in probs[1]
 
 
@@ -389,3 +389,21 @@ def test_a_named_period_written_as_text_is_a_problem():
     q = {"measures": ["orders.count"], "time_dimensions": [
         {"dimension": "orders.created_at", "dateRange": "November 2024 to December 2024"}]}
     assert any("explicit dates" in p for p in qb.validate_query(q, META))
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("November 2025", ["2025-11-01", "2025-11-30"]),
+    ("Feb 2024", ["2024-02-01", "2024-02-29"]),
+    ("2025-11", ["2025-11-01", "2025-11-30"]),
+    ("Q3 2025", ["2025-07-01", "2025-09-30"]),
+    ("2025 q4", ["2025-10-01", "2025-12-31"]),
+    ("2025", ["2025-01-01", "2025-12-31"]),
+    ("last 2 years", "last 2 years"),
+    ("Smarch 2025", "Smarch 2025"),
+    (["2025-01-01", "2025-01-31"], ["2025-01-01", "2025-01-31"]),
+])
+def test_named_periods_become_iso_dates(text, expected):
+    assert qb.named_period(text) == expected
+    if isinstance(expected, list):
+        td = qb.TimeDimension(dimension="v.d", dateRange=text)
+        assert td.dateRange == expected

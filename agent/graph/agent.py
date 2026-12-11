@@ -834,6 +834,7 @@ async def explain_change(
     problem = guard.check_provenance(scope, state.get("messages", []))
     if problem:
         return json.dumps({"error": problem, "guard": "build_query_required"})
+    period, compare_period = qb.named_period(period), qb.named_period(compare_period)
     for name, dr in (("period", period), ("compare_period", compare_period)):
         if (why := qb.bad_date_range(dr)):
             return json.dumps({"error": f"{name}: {why}"})
@@ -1445,6 +1446,8 @@ def guarded_query_cube(mcp_query_cube):
         order: dict = {},
     ) -> str:
         """Execute a Cube.js query and return results as JSON."""
+        time_dimensions = [{**td, "dateRange": qb.named_period(td["dateRange"])}
+                           if isinstance(td, dict) and "dateRange" in td else td for td in time_dimensions]
         args = {"measures": measures, "dimensions": dimensions, "filters": filters,
                 "time_dimensions": time_dimensions, "limit": limit, "order": order}
         if (bad := qb.spec_problems(args)):   # shapes Cube would reject or misread

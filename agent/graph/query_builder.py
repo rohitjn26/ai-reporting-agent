@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import json
 import os
+import calendar
 import re
 from functools import lru_cache
 from typing import Any, Callable, Literal, Optional, Union
@@ -45,6 +46,11 @@ class TimeDimension(BaseModel):
     granularity: Optional[Literal["day", "week", "month", "quarter", "year"]] = None
     # two ISO dates, or relative text Cube reads reliably ("last 2 years", "this month")
     dateRange: Optional[Union[str, list[str]]] = None
+
+    @field_validator("dateRange", mode="before")
+    @classmethod
+    def _named(cls, v):
+        return named_period(v)
 
     @field_validator("dateRange")
     @classmethod
@@ -316,6 +322,32 @@ _CUBE_RELATIVE = re.compile(
     r"^\s*(?:today|yesterday|(?:this|last|next)\s+(?:week|month|quarter|year)"
     r"|(?:last|next)\s+\d+\s+(?:day|week|month|quarter|year)s?)\s*$", re.I)
 _ISO_DAY = re.compile(r"^\d{4}-\d{2}-\d{2}")
+
+
+_MONTHS = {m.lower(): i for i, m in enumerate(calendar.month_name) if m} | {
+    m.lower(): i for i, m in enumerate(calendar.month_abbr) if m}
+_NAMED = re.compile(r"^\s*(?:(?P<mon>[a-z]+)\.?,?\s+(?P<my>\d{4})|(?P<ym>\d{4})-(?P<mm>\d{1,2})"
+                    r"|q(?P<q>[1-4])\s+(?P<qy>\d{4})|(?P<yq>\d{4})\s+q(?P<q2>[1-4])|(?P<y>\d{4}))\s*$", re.I)
+
+
+def named_period(date_range):
+    """A named month / quarter / year ("November 2025", "2025-11", "Q3 2025", "2025") as an
+    ISO pair, which Cube reads exactly; anything else is returned unchanged."""
+    m = _NAMED.match(date_range) if isinstance(date_range, str) else None
+    if not m:
+        return date_range
+    g = m.groupdict()
+    if g["y"]:
+        y, first, last = int(g["y"]), 1, 12
+    elif g["q"] or g["q2"]:
+        q = int(g["q"] or g["q2"])
+        y, first, last = int(g["qy"] or g["yq"]), 3 * q - 2, 3 * q
+    else:
+        mon = _MONTHS.get((g["mon"] or "").lower()) if g["mon"] else int(g["mm"])
+        if not mon or not 1 <= mon <= 12:
+            return date_range
+        y, first, last = int(g["my"] or g["ym"]), mon, mon
+    return [f"{y:04d}-{first:02d}-01", f"{y:04d}-{last:02d}-{calendar.monthrange(y, last)[1]:02d}"]
 
 
 def bad_date_range(date_range) -> str | None:

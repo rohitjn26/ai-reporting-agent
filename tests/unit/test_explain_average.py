@@ -277,3 +277,9 @@ async def test_an_average_that_barely_moved_is_not_broken_down(monkeypatch):
 def test_a_row_without_a_date_gets_no_time_label():
     assert agent._time_label(None, "quarter") is None
     assert agent._time_label("2025-08-01T00:00:00.000", "quarter") == "2025-Q3"
+
+
+
+async def test_a_filter_in_the_wrong_shape_is_sent_back():
+    out = await _call({"measure": "v.avg_score", "filters": [{"v.state": "SP"}]}, {"measures": ["v.avg_score"]})
+    assert out["error"].startswith("Not run") and "{member, operator, values}" in out["error"]

@@ -33,53 +33,101 @@ import json
 import os
 import re
 from functools import lru_cache
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Literal, Optional, Union
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
 
 
 # ── the query shape the model must emit ───────────────────────────────────────
 
 class TimeDimension(BaseModel):
     dimension: str
-    granularity: Optional[str] = None          # day|week|month|quarter|year
-    dateRange: Optional[Any] = None            # e.g. "last 30 days" or [from, to]
+    granularity: Optional[Literal["day", "week", "month", "quarter", "year"]] = None
+    # two ISO dates, or relative text Cube reads reliably ("last 2 years", "this month")
+    dateRange: Optional[Union[str, list[str]]] = None
+
+    @field_validator("dateRange")
+    @classmethod
+    def _reliable(cls, v):
+        if (why := bad_date_range(v)):
+            raise ValueError(why)
+        return v
 
 
-def normalize_filters(filters: list) -> list:
-    """Cube's filter shape, whatever the model wrote: {"view.member": "value"} or
-    {"dimension": ...} become {"member", "operator": "equals", "values": [...]};
-    and/or groups are normalised inside. Anything unrecognisable is dropped."""
-    out = []
-    for f in filters or []:
-        if not isinstance(f, dict):
-            continue
-        for group in ("and", "or"):
-            if isinstance(f.get(group), list):
-                out.append({group: normalize_filters(f[group])})
-                break
-        else:
-            if f.get("member") or f.get("dimension"):
-                g = {**f, "member": f.get("member") or f.get("dimension")}
-                g.pop("dimension", None)
-                g.setdefault("operator", "equals")
-                if "values" in g and not isinstance(g["values"], list):
-                    g["values"] = [g["values"]]
-                if "values" in g:
-                    g["values"] = [str(v) for v in g["values"]]
-                out.append(g)
-            elif len(f) == 1:   # shorthand {"view.member": value}
-                (member, value), = f.items()
-                if isinstance(member, str) and "." in member:
-                    vals = value if isinstance(value, list) else [value]
-                    out.append({"member": member, "operator": "equals", "values": [str(v) for v in vals]})
-    return out
+Operator = Literal["equals", "notEquals", "contains", "notContains", "startsWith", "endsWith",
+                   "gt", "gte", "lt", "lte", "set", "notSet"]
+
+
+class Filter(BaseModel):
+    """One Cube filter. A time window is not a filter: it goes in time_dimensions[].dateRange."""
+    member: str
+    operator: Operator
+    values: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _near_misses(cls, v):
+        # two spellings models write for the same thing; anything else fails (→ one repair)
+        if isinstance(v, dict):
+            v = dict(v)
+            if "member" not in v and "dimension" in v:
+                v["member"] = v.pop("dimension")
+            if "values" not in v and "value" in v:
+                v["values"] = v.pop("value")
+            if "values" in v and not isinstance(v["values"], list):
+                v["values"] = [v["values"]]
+            if isinstance(v.get("values"), list):
+                v["values"] = [str(x) for x in v["values"]]
+        return v
+
+    @model_validator(mode="after")
+    def _values_needed(self):
+        if self.operator not in ("set", "notSet") and not self.values:
+            raise ValueError(f"filter on {self.member}: operator {self.operator} needs values")
+        return self
+
+
+class FilterGroup(BaseModel):
+    """{"and": [...]} or {"or": [...]} of filters."""
+    model_config = ConfigDict(populate_by_name=True)
+    and_: Optional[list[Union[Filter, "FilterGroup"]]] = Field(default=None, alias="and")
+    or_: Optional[list[Union[Filter, "FilterGroup"]]] = Field(default=None, alias="or")
+
+    @model_validator(mode="after")
+    def _one_kind(self):
+        if (self.and_ is None) == (self.or_ is None):
+            raise ValueError("a filter group needs exactly one of 'and' or 'or'")
+        return self
+
+
+FilterGroup.model_rebuild()
+
+
+def spec_problems(query: dict) -> list[str]:
+    """Why a hand-passed query's filters / time ranges don't fit the types (for tools that
+    take a query from the model directly: query_cube, explain_change, explain_average)."""
+    problems = []
+    for f in query.get("filters") or []:
+        try:
+            (FilterGroup if isinstance(f, dict) and ("and" in f or "or" in f) else Filter).model_validate(f)
+        except ValidationError as e:
+            problems.append(f"filter {f!r}: {_short(e)}")
+    for td in query.get("time_dimensions") or []:
+        try:
+            TimeDimension.model_validate(td)
+        except ValidationError as e:
+            problems.append(f"time dimension {td!r}: {_short(e)}")
+    return problems
+
+
+def _short(e: ValidationError) -> str:
+    return "; ".join(f"{'.'.join(map(str, x['loc'])) or 'value'}: {x['msg']}" for x in e.errors()[:3])
 
 
 class CubeQuery(BaseModel):
     measures: list[str] = Field(default_factory=list)
     dimensions: list[str] = Field(default_factory=list)
-    filters: list[dict] = Field(default_factory=list)
+    filters: list[Union[Filter, FilterGroup]] = Field(default_factory=list)
     time_dimensions: list[TimeDimension] = Field(default_factory=list)
     order: dict[str, str] = Field(default_factory=dict)   # member -> asc|desc
     limit: Optional[int] = None
@@ -94,13 +142,25 @@ class CubeQuery(BaseModel):
         "user's words, e.g. 'days between review creation and answer'. Empty when every "
         "part maps to an existing member."))
 
+    @field_validator("missing", mode="before")
+    @classmethod
+    def _missing_as_list(cls, v):
+        # the model sometimes writes the list as one string
+        if isinstance(v, str):
+            try:
+                parsed = json.loads(v)
+            except ValueError:
+                return [v] if v.strip() else []
+            return parsed if isinstance(parsed, list) else [str(parsed)]
+        return v
+
     def to_query(self) -> dict:
         """Drop empties so the result matches what query_cube expects."""
         q: dict = {"measures": self.measures}
         if self.dimensions:
             q["dimensions"] = self.dimensions
         if self.filters:
-            q["filters"] = normalize_filters(self.filters)
+            q["filters"] = [f.model_dump(by_alias=True, exclude_none=True) for f in self.filters]
         if self.time_dimensions:
             q["time_dimensions"] = [t.model_dump(exclude_none=True) for t in self.time_dimensions]
         if self.order:
@@ -142,6 +202,8 @@ Rules:
   "Q3 2025", "2024 to 2025") as explicit [from, to] dates, e.g. ["2024-11-01", "2024-12-31"].
   Never put dates or time windows in `filters`.
 - For "top N" / "highest" / "lowest", set order (member -> asc|desc) AND limit.
+- A filter is {member, operator, values}: "more than 1 payment" is
+  {"member": "...payment_sequential", "operator": "gt", "values": ["1"]}.
 - Read each field's description — it lists synonyms (e.g. revenue = sales = earnings).
 - Do NOT invent fields, filters, or metrics that weren't asked for.
 - In `reads_as`, say in one plain sentence what the result shows. Then compare it with
@@ -345,7 +407,9 @@ def validate_query(query: dict, metadata: list[dict]) -> list[str]:
 @lru_cache(maxsize=None)
 def _default_llm(model: str):
     from langchain_anthropic import ChatAnthropic
-    return ChatAnthropic(model=model, temperature=0).with_structured_output(CubeQuery)
+    # include_raw: a reply that doesn't fit the types comes back as an error, not an
+    # exception, so build_query can feed it into its one repair
+    return ChatAnthropic(model=model, temperature=0).with_structured_output(CubeQuery, include_raw=True)
 
 
 @lru_cache(maxsize=None)
@@ -462,6 +526,24 @@ def _invoke(llm, request: str, schema_text: str, context: str | None,
     return _call(llm, msgs, config)
 
 
+def _parsed(reply) -> tuple[Optional[CubeQuery], Optional[dict], Optional[str]]:
+    """(query, the raw arguments the model wrote, why they didn't fit) from a structured-
+    output reply — a CubeQuery directly (test fakes) or LangChain's include_raw dict."""
+    if isinstance(reply, CubeQuery):
+        return reply, None, None
+    if isinstance(reply, dict) and "parsed" in reply:
+        raw = reply.get("raw")
+        calls = getattr(raw, "tool_calls", None) or []
+        args = calls[0].get("args") if calls else None
+        err = reply.get("parsing_error")
+        if reply.get("parsed") is not None:
+            return reply["parsed"], args, None
+        cause = getattr(err, "__cause__", None) or err
+        text = _short(cause) if isinstance(cause, ValidationError) else str(cause or "no query returned")
+        return None, args, text[:400]
+    return None, None, f"unexpected reply: {type(reply).__name__}"
+
+
 # ── public API ────────────────────────────────────────────────────────────────
 
 def build_query(
@@ -500,24 +582,30 @@ def build_query(
     def check(q: dict) -> list[str]:
         return validate_query(q, view_meta) + [p for p in [period_problem(request, q, context)] if p]
 
-    result = _invoke(llm, request, schema_text, context, None, None, examples, config)
-    query = result.to_query()
-    problems = check(query)
+    def attempt(prior, feedback):
+        """One model call -> (CubeQuery or None, query dict, problems)."""
+        result, raw_args, error = _parsed(_invoke(llm, request, schema_text, context, prior, feedback,
+                                                   examples, config))
+        if result is None:   # the reply didn't fit the types: the error is the problem to fix
+            return None, raw_args or {}, [f"the query doesn't fit the required format — {error}"]
+        q = result.to_query()
+        return result, q, check(q)
 
+    result, query, problems = attempt(None, None)
     repairs = 0
     # a repair can't conjure a member that doesn't exist, so don't retry when parts are missing
-    while problems and repairs < max_repairs and not result.missing:
-        result = _invoke(llm, request, schema_text, context, query, problems, examples, config)
-        query = result.to_query()
-        problems = check(query)
+    while problems and repairs < max_repairs and not (result and result.missing):
+        result, query, problems = attempt(query, problems)
         repairs += 1
 
-    problems += [f"no field in the schema for: {m}" for m in result.missing]
+    if result is None:   # still not a valid query: nothing safe to run
+        query = {"measures": []}
+    problems += [f"no field in the schema for: {m}" for m in (result.missing if result else [])]
     if problems:
         # Surface, don't silently ship a bad query. Caller decides what to do.
         query["_validation_problems"] = problems
     # which view the router picked and why — for the query plan card
-    if result.reads_as:
+    if result is not None and result.reads_as:
         query["_reads_as"] = result.reads_as
     if view_meta:
         query["_view"] = view_meta[0].get("name")
@@ -556,8 +644,10 @@ def build_and_run(
     result = run_fn(query)
 
     if isinstance(result, dict) and result.get("error"):
-        fixed = _invoke(llm, request, schema_text, context, query,
-                        [f"Cube error: {result['error']}"], examples)
+        fixed, _, _ = _parsed(_invoke(llm, request, schema_text, context, query,
+                                      [f"Cube error: {result['error']}"], examples))
+        if fixed is None:    # the repair didn't fit the types: keep the failure as it was
+            return query, result
         query = fixed.to_query()
         result = run_fn(query)
     return query, result

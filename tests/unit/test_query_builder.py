@@ -260,25 +260,58 @@ def test_view_catalog_prefers_cubes_carried_in_view_meta():
     assert "  - participant (Participants): People enrolled." in qb.render_view_catalog([view])
 
 
-def test_filters_in_any_shape_come_out_in_cubes_shape():
-    assert qb.normalize_filters([
-        {"orders.country": "DE"},                                            # shorthand
-        {"orders.status": ["paid", "sent"]},
-        {"dimension": "orders.city", "values": "Berlin"},                   # old spelling
-        {"member": "orders.total", "operator": "gt", "values": [100]},
-        {"or": [{"orders.country": "FR"}, {"member": "orders.country", "operator": "notSet"}]},
-        "junk", {}]) == [
-        {"member": "orders.country", "operator": "equals", "values": ["DE"]},
-        {"member": "orders.status", "operator": "equals", "values": ["paid", "sent"]},
-        {"member": "orders.city", "values": ["Berlin"], "operator": "equals"},
-        {"member": "orders.total", "operator": "gt", "values": ["100"]},
-        {"or": [{"member": "orders.country", "operator": "equals", "values": ["FR"]},
-                {"member": "orders.country", "operator": "notSet"}]}]
+def test_filters_have_one_shape_with_two_tolerated_spellings():
+    f = qb.Filter.model_validate({"dimension": "orders.total", "operator": "gt", "value": 1})
+    assert f.model_dump() == {"member": "orders.total", "operator": "gt", "values": ["1"]}
+    assert qb.Filter.model_validate({"member": "orders.status", "operator": "notSet"}).values == []
 
 
-def test_build_query_returns_normalised_filters():
-    llm = FakeLLM(qb.CubeQuery(measures=["orders.total_revenue"], filters=[{"orders.country": "DE"}]))
-    q = qb.build_query("revenue in Germany", META, llm=llm)
+@pytest.mark.parametrize("bad", [
+    {"orders.country": "DE"},                                                   # shorthand
+    {"orders.payment_sequential": {"gt": 1}},                                    # shorthand + operator
+    {"member": "orders.created_at", "operator": "inDateRange", "values": ["2024-01-01", "2024-12-31"]},
+    {"member": "orders.country", "operator": "equals"},                         # no values
+])
+def test_filters_that_dont_fit_are_rejected(bad):
+    with pytest.raises(qb.ValidationError):
+        qb.Filter.model_validate(bad)
+
+
+def test_and_or_groups_and_named_periods():
+    g = qb.FilterGroup.model_validate({"or": [{"member": "o.c", "operator": "equals", "values": ["FR"]},
+                                              {"member": "o.c", "operator": "notSet"}]})
+    assert g.model_dump(by_alias=True, exclude_none=True)["or"][1] == {"member": "o.c", "operator": "notSet", "values": []}
+    with pytest.raises(qb.ValidationError):
+        qb.TimeDimension.model_validate({"dimension": "o.created_at", "dateRange": "November 2024 to December 2024"})
+    assert qb.TimeDimension.model_validate({"dimension": "o.created_at", "dateRange": "last 2 years"})
+
+
+def test_missing_written_as_one_string_is_accepted():
+    assert qb.CubeQuery(measures=["o.count"], missing='["days between a and b"]').missing == ["days between a and b"]
+    assert qb.CubeQuery(measures=["o.count"], missing="ratio of a to b").missing == ["ratio of a to b"]
+
+
+def test_spec_problems_for_queries_passed_by_hand():
+    assert qb.spec_problems({"filters": [{"member": "o.c", "operator": "equals", "values": ["DE"]}]}) == []
+    probs = qb.spec_problems({"filters": [{"o.c": "DE"}],
+                              "time_dimensions": [{"dimension": "o.t", "dateRange": "November 2025"}]})
+    assert len(probs) == 2 and "explicit dates" in probs[1]
+
+
+def test_a_reply_that_doesnt_fit_is_repaired_once():
+    from langchain_core.messages import AIMessage
+    try:
+        qb.CubeQuery.model_validate({"measures": ["orders.count"], "filters": [{"orders.country": "DE"}]})
+    except qb.ValidationError as e:
+        err = e
+    bad = {"raw": AIMessage(content="", tool_calls=[{"id": "1", "name": "CubeQuery",
+                                                     "args": {"measures": ["orders.count"], "filters": [{"orders.country": "DE"}]}}]),
+           "parsed": None, "parsing_error": err}
+    good = qb.CubeQuery(measures=["orders.count"],
+                        filters=[qb.Filter(member="orders.country", operator="equals", values=["DE"])])
+    llm = FakeLLM(bad, good)
+    q = qb.build_query("orders in Germany", META, llm=llm)
+    assert llm.calls == 2 and "_validation_problems" not in q
     assert q["filters"] == [{"member": "orders.country", "operator": "equals", "values": ["DE"]}]
 
 

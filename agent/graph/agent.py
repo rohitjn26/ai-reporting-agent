@@ -829,6 +829,8 @@ async def explain_change(
     """
     scope = {"measures": [measure], "filters": filters,
              "time_dimensions": [{"dimension": time_dimension}]}
+    if (bad := qb.spec_problems({"filters": filters})):
+        return json.dumps({"error": "Not run: " + "; ".join(bad) + ". Filters are {member, operator, values}; time windows go in a time dimension's dateRange (two ISO dates or 'last N months')."})
     problem = guard.check_provenance(scope, state.get("messages", []))
     if problem:
         return json.dumps({"error": problem, "guard": "build_query_required"})
@@ -1334,6 +1336,8 @@ async def explain_average(
     filters = [f for f in filters if not (compare and f.get("member") == compare.get("dimension"))]
     wanted = {"measures": [measure], "filters": filters,
               "dimensions": [compare["dimension"]] if compare else []}
+    if (bad := qb.spec_problems({"filters": filters})):
+        return json.dumps({"error": "Not run: " + "; ".join(bad) + ". Filters are {member, operator, values}; time windows go in a time dimension's dateRange (two ISO dates or 'last N months')."})
     problem = guard.check_provenance(wanted, state.get("messages", []))
     if problem:
         return json.dumps({"error": problem, "guard": "build_query_required"})
@@ -1443,6 +1447,8 @@ def guarded_query_cube(mcp_query_cube):
         """Execute a Cube.js query and return results as JSON."""
         args = {"measures": measures, "dimensions": dimensions, "filters": filters,
                 "time_dimensions": time_dimensions, "limit": limit, "order": order}
+        if (bad := qb.spec_problems(args)):   # shapes Cube would reject or misread
+            return json.dumps({"error": "Not run: " + "; ".join(bad) + ". Filters are {member, operator, values}; time windows go in a time dimension's dateRange (two ISO dates or 'last N months')."})
         problem = guard.check_provenance(args, state.get("messages", []))
         if problem:
             print(f"[guard] query_cube rejected: {problem[:120]}")

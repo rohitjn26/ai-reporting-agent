@@ -117,3 +117,12 @@ async def test_rejecting_the_suggestion_returns_the_feedback_not_a_change(monkey
     assert out["rejected"] is True and out["feedback"].startswith("subtract")
     assert "do not preview or commit" in out["instruction"]
     assert "measures" not in out and "dimensions" not in out
+
+
+async def test_a_rate_condition_prefills_an_avg_measure(monkeypatch, patch_lib):
+    seen = {}
+    monkeypatch.setattr(config_editor, "interrupt", lambda p: seen.update(p) or {"rejected": True})
+    await _run(cube_name="orders", intent="share of late orders",
+               suggested_rate_condition=" {CUBE}.status = 'late' ")
+    assert seen["suggested_field_type"] == "measure" and seen["suggested_type"] == "avg"
+    assert seen["suggested_sql"] == "CASE WHEN ({CUBE}.status = 'late') THEN 100.0 ELSE 0 END"

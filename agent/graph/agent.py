@@ -235,6 +235,10 @@ dimension that does NOT exist in the schema):
    - suggested_running_total: true for "cumulative" / "running total" / "so far" requests.
      There is no cumulative type: use type count (sql: the primary key, e.g. id) or sum
      with this flag. A measure's sql is a column or row expression — never COUNT()/SUM().
+   - suggested_rate_condition: for a share / rate / "% of X that Y" — the SQL condition
+     that is true for a counted row of this cube (EXISTS (...) when it depends on another
+     table). Code writes the measure (% of rows). Offer this when the share is missing;
+     a saved rate can be filtered, broken down and explained, a one-off `op` can't.
    The form will open pre-filled — the user can review and adjust before applying.
 
 When the user asks to MODIFY an existing cube config, use this exact flow — never skip steps:

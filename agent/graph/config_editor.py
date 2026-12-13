@@ -23,6 +23,12 @@ async def _lib_get(path: str) -> dict:
         return r.json()
 
 
+def rate_sql(condition: str) -> str:
+    """A rate as an avg measure: 100 for a row where the condition holds, else 0 — so the
+    average is the % of rows, and it filters, breaks down and explains like any average."""
+    return f"CASE WHEN ({condition.strip()}) THEN 100.0 ELSE 0 END"
+
+
 @tool
 async def edit_cube_config(
     cube_name: str,
@@ -33,6 +39,7 @@ async def edit_cube_config(
     suggested_type: str = "",
     suggested_title: str = "",
     suggested_running_total: bool = False,
+    suggested_rate_condition: str = "",
 ) -> str:
     """
     Interactively gather everything needed to edit a cube config.
@@ -52,7 +59,15 @@ async def edit_cube_config(
         suggested_title:      pre-fill form — human-readable display title
         suggested_running_total: pre-fill form — a cumulative / running total
                               over time (count or sum with an unbounded window)
+        suggested_rate_condition: pre-fill a RATE — the % of this cube's rows where a SQL
+                              condition holds ("share of orders with a split payment").
+                              Give just the condition on one row, e.g.
+                              "{CUBE}.status = 'late'", or EXISTS (...) when it depends on
+                              another table; the measure SQL is written for you.
     """
+    if suggested_rate_condition:
+        suggested_field_type, suggested_type = "measure", "avg"
+        suggested_sql = rate_sql(suggested_rate_condition)
     # ── fetch current config ──────────────────────────────────────────────────
     all_configs = await _lib_get("/v1/CUBE_CONFIG")
     config = next(

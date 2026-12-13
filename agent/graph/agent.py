@@ -28,7 +28,8 @@ except ImportError:  # postgres extras not installed — dev keeps using MemoryS
     dict_row = None
 
 from chart.renderer import render_chart
-from chart.replay import apply_mapping, build_table_grid, normalize_mapping
+from chart.replay import (apply_mapping, build_table_grid, format_time_value, member_title,
+                          normalize_mapping, row_key)
 from chart.server import serve_chart
 from graph.config_editor import LIBRARY_API, edit_cube_config
 from graph import query_builder as qb
@@ -107,8 +108,9 @@ When the user asks for a chart or data insight:
    Wait for their answer before calling create_chart.
 4. Call create_chart with the result_id query_cube returned plus a mapping
    (label_dimension, series_measures, optional series_dimension — the same shape
-   save_graph uses). For chart_type="table" pass just result_id. Do NOT copy rows
-   into labels/datasets/columns/rows yourself — those are only for values you derived.
+   save_graph uses). For chart_type="table" pass just result_id. A share, ratio or
+   difference (of two measures, or of two results such as "orders with X" vs "all
+   orders") is create_chart's `op` — never compute it yourself.
 
 Supported chart types: bar, line, pie, doughnut, table.
 Always call create_chart at the end — the user expects a visual result.
@@ -124,22 +126,18 @@ chart showed it — call build_query again with the right range and chart that. 
 the data shows apart from outside explanations: "orders double in Nov-Dec while freight
 per order stays flat" is data; "holiday shopping" is a guess — leave it out.
 
-Sometimes the existing measures and dimensions alone cannot produce what the user
-asked for, so you derive the result yourself — by writing new SQL, bucketing values
-(e.g. "0-5", "6-10", "26+"), computing a ratio, categorising, or otherwise
-transforming the data in your reasoning. Whenever you did this:
-1. Render the chart first as normal so the user gets their result immediately.
-2. Write your normal summary of the chart. Then, on a brand new line, output the exact
-   marker %%SAVE_OFFER%% followed by the persistence offer as a SEPARATE short message:
-   "This [bucket/ratio/grouping] isn't a saved [measure/dimension] yet. Want me to add it
-   to the [cube_name] cube so it's reusable next time?"
+Sometimes no existing measure or dimension gives what the user asked for (a bucket such
+as "0-5 / 6-10 / 26+", a category, a calculation that create_chart's `op` can't do).
+Don't compute it yourself — every number shown comes from a query or create_chart.
+1. Say plainly what's missing, and show the nearest thing the data has, if any.
+2. Then, on a brand new line, output the exact marker %%SAVE_OFFER%% followed by the offer
+   as a SEPARATE short message: "This [bucket/ratio/grouping] isn't a saved
+   [measure/dimension] yet. Want me to add it to the [cube_name] cube?"
    The marker MUST be on its own, before the offer — it tells the UI to show the offer as
    a separate message. Never mention the marker itself to the user.
 3. If the user says yes, follow the add-field flow below: call edit_cube_config with
-   suggested_field_type ("measure" or "dimension"), and a suggested_sql that
-   reproduces exactly the transformation you used. The form opens pre-filled for review.
-Only offer this when you actually derived something new — not for plain queries that
-already map cleanly to existing measures and dimensions.
+   suggested_field_type ("measure" or "dimension") and a suggested_sql for it. The form
+   opens pre-filled for review; once added, query and chart it as normal.
 
 SAVING A GRAPH (only when the user explicitly asks to save/keep a chart):
 A saved graph is a reusable recipe, not an image — it stores the Cube query and a
@@ -705,17 +703,18 @@ _RESULTS_KEPT   = 200      # oldest results are dropped past this (in-memory, pe
 _results: "OrderedDict[str, dict]" = OrderedDict()
 
 
-def _store_result(query: dict, rows: list, annotation: dict) -> str:
+def _store_result(query: dict, rows: list, annotation: dict, additive=frozenset()) -> str:
     rid = "r_" + uuid.uuid4().hex[:8]
-    _results[rid] = {"query": query, "rows": rows, "annotation": annotation}
+    _results[rid] = {"query": query, "rows": rows, "annotation": annotation, "additive": set(additive)}
     while len(_results) > _RESULTS_KEPT:
         _results.popitem(last=False)
     return rid
 
 
-def compact_result(query: dict, raw: str) -> str:
+def compact_result(query: dict, raw: str, additive=frozenset()) -> str:
     """Store a query_cube result and return what the model should see. Errors and
-    unparseable output pass through unchanged."""
+    unparseable output pass through unchanged. `additive`: measures that may be summed
+    (sum / count) — only those get a total and shares in the summary."""
     try:
         parsed = json.loads(raw)
     except ValueError:
@@ -723,7 +722,7 @@ def compact_result(query: dict, raw: str) -> str:
     if not isinstance(parsed, dict) or parsed.get("error") or "data" not in parsed:
         return raw
     rows = parsed.get("data") or []
-    rid = _store_result(query, rows, parsed.get("annotation") or {})
+    rid = _store_result(query, rows, parsed.get("annotation") or {}, additive)
     out = {"result_id": rid, "row_count": len(rows),
            "columns": list(rows[0].keys()) if rows else []}
     whole = json.dumps(rows, default=str)
@@ -735,7 +734,9 @@ def compact_result(query: dict, raw: str) -> str:
             f"Only the first {PREVIEW_ROWS} of {len(rows)} rows are shown. To chart this "
             "result call create_chart with result_id and a mapping — it reads all rows. "
             "Do not try to summarise or bucket rows you cannot see: if the user needs a "
-            "rollup, call build_query again for an aggregated query.")
+            "rollup, call build_query again for an aggregated query. `summary` is computed "
+            "from ALL rows — quote it.")
+        out["summary"] = result_summary(_results[rid])
     out["sql"] = parsed.get("sql", "")
     return json.dumps(out, default=str)
 
@@ -1456,7 +1457,13 @@ def guarded_query_cube(mcp_query_cube):
         if problem:
             print(f"[guard] query_cube rejected: {problem[:120]}")
             return json.dumps({"error": problem, "guard": "build_query_required"})
-        out = compact_result(args, _tool_output_text(await mcp_query_cube.ainvoke(args)))
+        raw = _tool_output_text(await mcp_query_cube.ainvoke(args))
+        try:
+            views, _ = await _fetch_cube_metadata()
+            additive = {m for m in measures if drill.is_additive(m, views)}
+        except (httpx.HTTPStatusError, httpx.TransportError):
+            additive = set()   # summaries then leave out totals and shares
+        out = compact_result(args, raw, additive)
         return await _with_data_span(args, out)
 
     query_cube.description = (
@@ -1785,18 +1792,16 @@ def safe_commit(mcp_commit, reload_tool, rollback_tool):
 @tool
 def create_chart(
     chart_type: str,
-    result_id: str = "",
+    result_id: str,
     mapping: dict = {},
-    labels: list[str] = [],
-    datasets: list[dict] = [],
     title: str = "",
-    columns: list[str] = [],
-    rows: list[list] = [],
+    op: str = "",
+    other_result_id: str = "",
 ) -> str:
     """
-    Render a Chart.js chart (or an HTML table) in the UI's preview panel.
+    Render a Chart.js chart (or an HTML table) in the UI's preview panel from a
+    query_cube result — every number comes from the stored rows; none are typed.
 
-    PREFERRED — chart a query_cube result directly (all rows, nothing to copy):
         result_id: the result_id query_cube returned
         mapping:   for bar / line / pie / doughnut (omit for "table"):
                    {"label_dimension": "<x-axis / segment dimension>",
@@ -1804,38 +1809,148 @@ def create_chart(
                     "series_dimension": null}   # or a dimension to split into one series per value
         For chart_type="table" just pass result_id — every column is shown.
 
-    ONLY when you derived the numbers yourself (a bucket, ratio or regrouping that
-    no query returns), pass the values directly instead of result_id:
-        bar / line / pie / doughnut: labels (list of strings) + datasets
-                   (list of {"label": str, "data": [numbers]})
-        table:     columns (header strings) + rows (list of flat lists, one per record)
+    A share, ratio or difference is computed here, per label — never by you:
+        op: "share" (A ÷ B × 100, a %), "ratio" (A ÷ B) or "difference" (A − B)
+        other_result_id: B, another query_cube result with the same label_dimension
+                   (e.g. A = orders with >1 payment by month, B = all orders by month).
+                   Omit it to combine the two series_measures of one result instead.
+
+    Returns a summary per series to quote (lowest, highest, biggest moves or top items
+    with shares) — describe the chart from it; don't compute numbers yourself.
 
     Args:
         chart_type: "bar" | "line" | "pie" | "doughnut" | "table"
         title:      optional chart title
     """
-    if result_id:
-        res = _results.get(result_id)
+    def stored(rid):
+        res = _results.get(rid)
         if res is None:
-            return json.dumps({"error": f"Unknown or expired result_id '{result_id}'. "
-                                        "Run query_cube again and use its new result_id."})
-        q, data, ann = res["query"], res["rows"], res["annotation"]
+            raise LookupError(f"Unknown or expired result_id '{rid}'. Run query_cube again and use its new result_id.")
+        return res
+
+    def series(res, mapping):
+        q = res["query"]
+        mapping = normalize_mapping(mapping or {}, q)
+        if (problems := graph_mapping_problems(q, mapping)):
+            raise ValueError(problems)
+        return apply_mapping(res["rows"], res["annotation"], mapping, q)
+
+    try:
+        res = stored(result_id)
         if chart_type == "table":
-            columns, rows = build_table_grid(data, ann, q)
-        else:
-            mapping = normalize_mapping(mapping or {}, q)
-            problems = graph_mapping_problems(q, mapping)
-            if problems:
-                return json.dumps({"error": "Bad mapping for this result:", "details": problems})
-            labels, datasets = apply_mapping(data, ann, mapping, q)
-    html = render_chart(chart_type, labels, datasets, title, columns or None, rows or None)
+            columns, rows = build_table_grid(res["rows"], res["annotation"], res["query"])
+            html = render_chart(chart_type, [], [], title, columns, rows)
+            serve_chart(html, open_browser=True)
+            return json.dumps({"rendered": True, "note": _CHART_NOTE})
+        labels, datasets = series(res, mapping)
+        label_dim = normalize_mapping(mapping or {}, res["query"]).get("label_dimension")
+        is_time = any(td.get("dimension") == label_dim and td.get("granularity")
+                      for td in res["query"].get("time_dimensions") or [])
+        additive = not op and set(mapping.get("series_measures") or []) <= res.get("additive", set())
+        if op:
+            if op not in _OPS:
+                return json.dumps({"error": f"op must be one of {list(_OPS)}"})
+            if other_result_id:
+                other = stored(other_result_id)
+                m = {**mapping, "series_measures": [x for x in mapping.get("series_measures") or []
+                                                    if x in other["query"].get("measures", [])]
+                     or other["query"].get("measures", [])[:1]}
+                b_labels, b_sets = series(other, m)
+                if len(b_sets) not in (1, len(datasets)):
+                    return json.dumps({"error": "other_result_id must give one series, or as many as result_id"})
+                pairs = [(a, b_sets[0] if len(b_sets) == 1 else b_sets[i]) for i, a in enumerate(datasets)]
+            else:
+                if len(datasets) != 2:
+                    return json.dumps({"error": "without other_result_id, op needs exactly two series_measures (A, B)"})
+                b_labels, pairs = labels, [tuple(datasets)]
+            datasets = [_combine(op, labels, a, b_labels, b) for a, b in pairs]
+    except LookupError as e:
+        return json.dumps({"error": str(e)})
+    except ValueError as e:
+        return json.dumps({"error": "Bad mapping for this result:", "details": e.args[0]})
+    html = render_chart(chart_type, labels, datasets, title, None, None)
     serve_chart(html, open_browser=True)
-    # Don't return a URL — the UI renders the chart in its preview panel. Telling
-    # the model a localhost:PORT link would make it narrate a broken URL to the user.
-    return (
-        "Chart rendered in the preview panel. Do NOT mention any URL or link — "
-        "just briefly describe what the chart shows."
-    )
+    return json.dumps({"rendered": True, "summary": [describe_series(labels, d, is_time, additive) for d in datasets], "note": _CHART_NOTE},
+                      default=str)
+
+
+# Don't return a URL — the UI renders the chart in its preview panel; a localhost link
+# would make the model narrate a broken URL to the user.
+_CHART_NOTE = ("Chart rendered in the preview panel. Do NOT mention any URL or link. "
+               "Describe it briefly, quoting numbers only from `summary` or the query rows.")
+
+_OPS = {"share": lambda a, b: a / b * 100, "ratio": lambda a, b: a / b, "difference": lambda a, b: a - b}
+_OP_NAME = {"share": "{a} as % of {b}", "ratio": "{a} ÷ {b}", "difference": "{a} − {b}"}
+
+
+def _combine(op: str, labels: list, a: dict, b_labels: list, b: dict) -> dict:
+    """A op B per label (matched by label, so B may list them in another order)."""
+    by_label = dict(zip(map(str, b_labels), b["data"]))
+    data = []
+    for label, x in zip(labels, a["data"]):
+        y = by_label.get(str(label))
+        ok = x is not None and y is not None and not (op != "difference" and y == 0)
+        data.append(round(_OPS[op](x, y), 4) if ok else None)
+    return {"label": _OP_NAME[op].format(a=a["label"], b=b["label"]), "data": data}
+
+
+def _num_or_none(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x else None   # NaN -> None
+
+
+def _pct(new, old):
+    return round((new - old) / abs(old) * 100, 1) if old else None
+
+
+def describe_series(labels: list, d: dict, is_time: bool, additive: bool, top: int = 5) -> dict:
+    """What code can say about one series, so the model quotes numbers instead of reading
+    them off rows (it may see only a preview). Time series: ends, overall change and the
+    biggest moves between neighbouring points. Others: top / bottom items, and for an
+    additive measure the total, each top item's share and the top items' combined share."""
+    pts = [(str(l), x) for l, v in zip(labels, d["data"]) if (x := _num_or_none(v)) is not None]
+    out = {"series": d["label"], "points": len(pts)}
+    if not pts:
+        return out
+    r = lambda p: {"label": p[0], "value": _round(p[1])}
+    out["min"], out["max"] = r(min(pts, key=lambda p: p[1])), r(max(pts, key=lambda p: p[1]))
+    total = sum(x for _, x in pts) if additive else None
+    if total is not None:
+        out["total"] = _round(total)
+    if is_time:
+        out["first"], out["last"] = r(pts[0]), r(pts[-1])
+        out["change_first_to_last_pct"] = _pct(pts[-1][1], pts[0][1])
+        moves = [{"label": b[0], "from": a[0], "change_pct": c}
+                 for a, b in zip(pts, pts[1:]) if (c := _pct(b[1], a[1])) is not None]
+        out["biggest_moves"] = sorted(moves, key=lambda m: -abs(m["change_pct"]))[:3]
+    elif len(pts) > 1:
+        ranked = sorted(pts, key=lambda p: -p[1])
+        share = (lambda x: round(x / total * 100, 1)) if total else None
+        out["top"] = [{**r(p), **({"share_pct": share(p[1])} if share else {})} for p in ranked[:top]]
+        if len(ranked) > top:
+            out["bottom"] = [r(p) for p in ranked[-top:]]
+            if share:
+                out["top_share_pct"] = share(sum(x for _, x in ranked[:top]))
+    return out
+
+
+def result_summary(res: dict) -> list[dict]:
+    """describe_series for each measure of a stored query result, over ALL its rows.
+    A row's label is its dimension values; it is a time series when the only dimension
+    is a time dimension with a granularity."""
+    q, rows = res["query"], res["rows"]
+    tds = [td for td in q.get("time_dimensions") or [] if td.get("granularity")]
+    keys = [(row_key(m, q), None) for m in q.get("dimensions") or []] + \
+           [(row_key(td["dimension"], q), td["granularity"]) for td in tds]
+    is_time = bool(tds) and len(keys) == 1
+    labels = [" · ".join(str(format_time_value(row.get(k), g) if g else row.get(k)) for k, g in keys)
+              for row in rows]
+    return [describe_series(labels, {"label": member_title(m, res["annotation"]), "data": [row.get(m) for row in rows]},
+                            is_time, m in res.get("additive", set()))
+            for m in q.get("measures") or []]
 
 
 def graph_mapping_problems(query: dict, mapping: dict) -> list[str]:

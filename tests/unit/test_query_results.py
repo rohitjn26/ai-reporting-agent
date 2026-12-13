@@ -122,10 +122,79 @@ def test_unknown_result_id_asks_for_a_rerun(rendered):
     assert "query_cube again" in out["error"] and not rendered
 
 
-def test_direct_values_still_work_for_derived_charts(rendered):
-    agent.create_chart.invoke({"chart_type": "pie", "labels": ["0-5", "6+"],
-                               "datasets": [{"label": "n", "data": [3, 4]}]})
-    assert rendered[0][1] == ["0-5", "6+"]
+def test_numbers_cannot_be_typed_into_a_chart():
+    assert not {"labels", "datasets", "columns", "rows"} & set(agent.create_chart.args)
+
+
+def _bar(**kw):
+    return json.loads(agent.create_chart.invoke({"chart_type": "bar", **kw,
+                                                 "mapping": {"label_dimension": "s.country",
+                                                             "series_measures": ["s.revenue"]}}))
+
+
+def test_share_of_two_results_is_computed_per_label(rendered):
+    part = json.loads(agent.compact_result(Q, _raw([{"s.country": "DE", "s.revenue": "15"},
+                                                    {"s.country": "FR", "s.revenue": "3"}])))["result_id"]
+    # the total lists the labels in another order and has one the part lacks
+    whole = json.loads(agent.compact_result(Q, _raw([{"s.country": "FR", "s.revenue": "0"},
+                                                     {"s.country": "DE", "s.revenue": "100"},
+                                                     {"s.country": "IT", "s.revenue": "9"}])))["result_id"]
+    out = _bar(result_id=part, op="share", other_result_id=whole)
+    _, labels, datasets, *_ = rendered[0]
+    assert labels == ["DE", "FR"] and datasets[0]["data"] == [15.0, None]   # ÷0 -> gap, not a number
+    assert datasets[0]["label"] == "Revenue as % of Revenue"
+    assert out["summary"][0]["max"] == {"label": "DE", "value": 15.0} and out["summary"][0]["points"] == 1
+
+
+def test_ratio_of_two_measures_in_one_result(rendered):
+    q = {**Q, "measures": ["s.revenue", "s.orders"]}
+    rid = json.loads(agent.compact_result(q, _raw([{"s.country": "DE", "s.revenue": "50", "s.orders": "4"}])))["result_id"]
+    agent.create_chart.invoke({"chart_type": "bar", "result_id": rid, "op": "ratio",
+                               "mapping": {"label_dimension": "s.country",
+                                           "series_measures": ["s.revenue", "s.orders"]}})
+    assert rendered[0][2][0]["data"] == [12.5]
+
+
+def test_op_errors_are_explained(rendered):
+    rid = json.loads(agent.compact_result(Q, _raw(_rows(3))))["result_id"]
+    assert "op must be" in _bar(result_id=rid, op="sum")["error"]
+    assert "two series_measures" in _bar(result_id=rid, op="ratio")["error"]
+    assert "query_cube again" in _bar(result_id=rid, op="share", other_result_id="r_gone")["error"]
+    assert not rendered
+
+
+def test_time_series_summary_has_ends_and_biggest_moves():
+    d = agent.describe_series(["Jan", "Feb", "Mar", "Apr"], {"label": "x", "data": [100, None, 50, 150]},
+                              is_time=True, additive=True)
+    assert d["min"] == {"label": "Mar", "value": 50.0} and d["total"] == 300.0
+    assert d["first"]["label"] == "Jan" and d["change_first_to_last_pct"] == 50.0
+    assert d["biggest_moves"][0] == {"label": "Apr", "from": "Mar", "change_pct": 200.0}
+
+
+def test_category_summary_shares_only_for_additive_measures():
+    labels, data = [f"C{i}" for i in range(7)], [70, 10, 5, 5, 4, 3, 3]
+    d = agent.describe_series(labels, {"label": "rev", "data": data}, is_time=False, additive=True)
+    assert d["top"][0] == {"label": "C0", "value": 70.0, "share_pct": 70.0}
+    assert d["top_share_pct"] == 94.0 and len(d["bottom"]) == 5
+    avg = agent.describe_series(labels, {"label": "avg", "data": data}, is_time=False, additive=False)
+    assert "total" not in avg and "share_pct" not in avg["top"][0] and "top_share_pct" not in avg
+
+
+def test_big_results_carry_a_summary_of_all_rows():
+    out = json.loads(agent.compact_result(Q, _raw(_rows(500)), additive={"s.revenue"}))
+    s = out["summary"][0]
+    assert s["points"] == 500 and s["max"] == {"label": "C499", "value": 4990.0}
+    assert s["total"] == sum(i * 10 for i in range(500))
+    assert "summary" not in json.loads(agent.compact_result(Q, _raw(_rows(3))))   # small: rows are shown
+
+
+def test_monthly_result_is_summarised_as_a_time_series():
+    q = {"measures": ["s.revenue"], "dimensions": [], "filters": [], "limit": 1000, "order": {},
+         "time_dimensions": [{"dimension": "s.created", "granularity": "month"}]}
+    rows = [{"s.created.month": f"{2000 + i // 12}-{i % 12 + 1:02d}-01T00:00:00.000",
+             "s.revenue": str(i)} for i in range(1, 150)]
+    s = json.loads(agent.compact_result(q, _raw(rows)))["summary"][0]
+    assert s["first"]["label"] == "Feb 2000" and "biggest_moves" in s and "total" not in s
 
 
 # ── get_cube_metadata: catalog first, one view on request ─────────────────────

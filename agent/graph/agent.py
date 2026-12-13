@@ -737,6 +737,10 @@ def compact_result(query: dict, raw: str, additive=frozenset()) -> str:
             "rollup, call build_query again for an aggregated query. `summary` is computed "
             "from ALL rows — quote it.")
         out["summary"] = result_summary(_results[rid])
+    if rows and len(rows) >= (query.get("limit") or 10_000):   # at the limit: Cube may have cut rows off
+        out["truncated"] = (f"The query hit its limit of {len(rows)} rows, so rows may be missing: no total, "
+                            "count or share can be read from this result. For a total, call build_query "
+                            "again without the per-row dimension.")
     out["sql"] = parsed.get("sql", "")
     return json.dumps(out, default=str)
 
@@ -1846,7 +1850,8 @@ def create_chart(
         label_dim = normalize_mapping(mapping or {}, res["query"]).get("label_dimension")
         is_time = any(td.get("dimension") == label_dim and td.get("granularity")
                       for td in res["query"].get("time_dimensions") or [])
-        additive = not op and set(mapping.get("series_measures") or []) <= res.get("additive", set())
+        additive = (not op and set(mapping.get("series_measures") or []) <= res.get("additive", set())
+                    and len(res["rows"]) < (res["query"].get("limit") or 10_000))
         if op:
             if op not in _OPS:
                 return json.dumps({"error": f"op must be one of {list(_OPS)}"})
@@ -1942,6 +1947,7 @@ def result_summary(res: dict) -> list[dict]:
     A row's label is its dimension values; it is a time series when the only dimension
     is a time dimension with a granularity."""
     q, rows = res["query"], res["rows"]
+    cut = len(rows) >= (q.get("limit") or 10_000)   # rows missing: sums and shares would be wrong
     tds = [td for td in q.get("time_dimensions") or [] if td.get("granularity")]
     keys = [(row_key(m, q), None) for m in q.get("dimensions") or []] + \
            [(row_key(td["dimension"], q), td["granularity"]) for td in tds]
@@ -1949,7 +1955,7 @@ def result_summary(res: dict) -> list[dict]:
     labels = [" · ".join(str(format_time_value(row.get(k), g) if g else row.get(k)) for k, g in keys)
               for row in rows]
     return [describe_series(labels, {"label": member_title(m, res["annotation"]), "data": [row.get(m) for row in rows]},
-                            is_time, m in res.get("additive", set()))
+                            is_time, m in res.get("additive", set()) and not cut)
             for m in q.get("measures") or []]
 
 

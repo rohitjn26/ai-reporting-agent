@@ -28,7 +28,8 @@ except ImportError:  # postgres extras not installed — dev keeps using MemoryS
     dict_row = None
 
 from chart.renderer import render_chart
-from chart.replay import apply_mapping, build_table_grid, normalize_mapping
+from chart.replay import (apply_mapping, build_table_grid, format_time_value, member_title,
+                          normalize_mapping, row_key)
 from chart.server import serve_chart
 from graph.config_editor import LIBRARY_API, edit_cube_config
 from graph import query_builder as qb
@@ -702,17 +703,18 @@ _RESULTS_KEPT   = 200      # oldest results are dropped past this (in-memory, pe
 _results: "OrderedDict[str, dict]" = OrderedDict()
 
 
-def _store_result(query: dict, rows: list, annotation: dict) -> str:
+def _store_result(query: dict, rows: list, annotation: dict, additive=frozenset()) -> str:
     rid = "r_" + uuid.uuid4().hex[:8]
-    _results[rid] = {"query": query, "rows": rows, "annotation": annotation}
+    _results[rid] = {"query": query, "rows": rows, "annotation": annotation, "additive": set(additive)}
     while len(_results) > _RESULTS_KEPT:
         _results.popitem(last=False)
     return rid
 
 
-def compact_result(query: dict, raw: str) -> str:
+def compact_result(query: dict, raw: str, additive=frozenset()) -> str:
     """Store a query_cube result and return what the model should see. Errors and
-    unparseable output pass through unchanged."""
+    unparseable output pass through unchanged. `additive`: measures that may be summed
+    (sum / count) — only those get a total and shares in the summary."""
     try:
         parsed = json.loads(raw)
     except ValueError:
@@ -720,7 +722,7 @@ def compact_result(query: dict, raw: str) -> str:
     if not isinstance(parsed, dict) or parsed.get("error") or "data" not in parsed:
         return raw
     rows = parsed.get("data") or []
-    rid = _store_result(query, rows, parsed.get("annotation") or {})
+    rid = _store_result(query, rows, parsed.get("annotation") or {}, additive)
     out = {"result_id": rid, "row_count": len(rows),
            "columns": list(rows[0].keys()) if rows else []}
     whole = json.dumps(rows, default=str)
@@ -732,7 +734,9 @@ def compact_result(query: dict, raw: str) -> str:
             f"Only the first {PREVIEW_ROWS} of {len(rows)} rows are shown. To chart this "
             "result call create_chart with result_id and a mapping — it reads all rows. "
             "Do not try to summarise or bucket rows you cannot see: if the user needs a "
-            "rollup, call build_query again for an aggregated query.")
+            "rollup, call build_query again for an aggregated query. `summary` is computed "
+            "from ALL rows — quote it.")
+        out["summary"] = result_summary(_results[rid])
     out["sql"] = parsed.get("sql", "")
     return json.dumps(out, default=str)
 
@@ -1453,7 +1457,13 @@ def guarded_query_cube(mcp_query_cube):
         if problem:
             print(f"[guard] query_cube rejected: {problem[:120]}")
             return json.dumps({"error": problem, "guard": "build_query_required"})
-        out = compact_result(args, _tool_output_text(await mcp_query_cube.ainvoke(args)))
+        raw = _tool_output_text(await mcp_query_cube.ainvoke(args))
+        try:
+            views, _ = await _fetch_cube_metadata()
+            additive = {m for m in measures if drill.is_additive(m, views)}
+        except (httpx.HTTPStatusError, httpx.TransportError):
+            additive = set()   # summaries then leave out totals and shares
+        out = compact_result(args, raw, additive)
         return await _with_data_span(args, out)
 
     query_cube.description = (
@@ -1805,8 +1815,8 @@ def create_chart(
                    (e.g. A = orders with >1 payment by month, B = all orders by month).
                    Omit it to combine the two series_measures of one result instead.
 
-    Returns a summary (min, max, first, last per series) to quote — describe the chart
-    from it; don't compute numbers yourself.
+    Returns a summary per series to quote (lowest, highest, biggest moves or top items
+    with shares) — describe the chart from it; don't compute numbers yourself.
 
     Args:
         chart_type: "bar" | "line" | "pie" | "doughnut" | "table"
@@ -1833,6 +1843,10 @@ def create_chart(
             serve_chart(html, open_browser=True)
             return json.dumps({"rendered": True, "note": _CHART_NOTE})
         labels, datasets = series(res, mapping)
+        label_dim = normalize_mapping(mapping or {}, res["query"]).get("label_dimension")
+        is_time = any(td.get("dimension") == label_dim and td.get("granularity")
+                      for td in res["query"].get("time_dimensions") or [])
+        additive = not op and set(mapping.get("series_measures") or []) <= res.get("additive", set())
         if op:
             if op not in _OPS:
                 return json.dumps({"error": f"op must be one of {list(_OPS)}"})
@@ -1856,7 +1870,7 @@ def create_chart(
         return json.dumps({"error": "Bad mapping for this result:", "details": e.args[0]})
     html = render_chart(chart_type, labels, datasets, title, None, None)
     serve_chart(html, open_browser=True)
-    return json.dumps({"rendered": True, "summary": chart_summary(labels, datasets), "note": _CHART_NOTE},
+    return json.dumps({"rendered": True, "summary": [describe_series(labels, d, is_time, additive) for d in datasets], "note": _CHART_NOTE},
                       default=str)
 
 
@@ -1880,20 +1894,63 @@ def _combine(op: str, labels: list, a: dict, b_labels: list, b: dict) -> dict:
     return {"label": _OP_NAME[op].format(a=a["label"], b=b["label"]), "data": data}
 
 
-def chart_summary(labels: list, datasets: list[dict]) -> list[dict]:
-    """Per series: lowest and highest (with labels), first and last — numbers to quote."""
-    out = []
-    for d in datasets:
-        pts = [(str(l), v) for l, v in zip(labels, d["data"]) if isinstance(v, (int, float))]
-        if not pts:
-            out.append({"series": d["label"], "points": 0})
-            continue
-        lo, hi = min(pts, key=lambda p: p[1]), max(pts, key=lambda p: p[1])
-        out.append({"series": d["label"], "points": len(pts),
-                    "min": {"label": lo[0], "value": _round(lo[1])}, "max": {"label": hi[0], "value": _round(hi[1])},
-                    "first": {"label": pts[0][0], "value": _round(pts[0][1])},
-                    "last": {"label": pts[-1][0], "value": _round(pts[-1][1])}})
+def _num_or_none(v):
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return x if x == x else None   # NaN -> None
+
+
+def _pct(new, old):
+    return round((new - old) / abs(old) * 100, 1) if old else None
+
+
+def describe_series(labels: list, d: dict, is_time: bool, additive: bool, top: int = 5) -> dict:
+    """What code can say about one series, so the model quotes numbers instead of reading
+    them off rows (it may see only a preview). Time series: ends, overall change and the
+    biggest moves between neighbouring points. Others: top / bottom items, and for an
+    additive measure the total, each top item's share and the top items' combined share."""
+    pts = [(str(l), x) for l, v in zip(labels, d["data"]) if (x := _num_or_none(v)) is not None]
+    out = {"series": d["label"], "points": len(pts)}
+    if not pts:
+        return out
+    r = lambda p: {"label": p[0], "value": _round(p[1])}
+    out["min"], out["max"] = r(min(pts, key=lambda p: p[1])), r(max(pts, key=lambda p: p[1]))
+    total = sum(x for _, x in pts) if additive else None
+    if total is not None:
+        out["total"] = _round(total)
+    if is_time:
+        out["first"], out["last"] = r(pts[0]), r(pts[-1])
+        out["change_first_to_last_pct"] = _pct(pts[-1][1], pts[0][1])
+        moves = [{"label": b[0], "from": a[0], "change_pct": c}
+                 for a, b in zip(pts, pts[1:]) if (c := _pct(b[1], a[1])) is not None]
+        out["biggest_moves"] = sorted(moves, key=lambda m: -abs(m["change_pct"]))[:3]
+    elif len(pts) > 1:
+        ranked = sorted(pts, key=lambda p: -p[1])
+        share = (lambda x: round(x / total * 100, 1)) if total else None
+        out["top"] = [{**r(p), **({"share_pct": share(p[1])} if share else {})} for p in ranked[:top]]
+        if len(ranked) > top:
+            out["bottom"] = [r(p) for p in ranked[-top:]]
+            if share:
+                out["top_share_pct"] = share(sum(x for _, x in ranked[:top]))
     return out
+
+
+def result_summary(res: dict) -> list[dict]:
+    """describe_series for each measure of a stored query result, over ALL its rows.
+    A row's label is its dimension values; it is a time series when the only dimension
+    is a time dimension with a granularity."""
+    q, rows = res["query"], res["rows"]
+    tds = [td for td in q.get("time_dimensions") or [] if td.get("granularity")]
+    keys = [(row_key(m, q), None) for m in q.get("dimensions") or []] + \
+           [(row_key(td["dimension"], q), td["granularity"]) for td in tds]
+    is_time = bool(tds) and len(keys) == 1
+    labels = [" · ".join(str(format_time_value(row.get(k), g) if g else row.get(k)) for k, g in keys)
+              for row in rows]
+    return [describe_series(labels, {"label": member_title(m, res["annotation"]), "data": [row.get(m) for row in rows]},
+                            is_time, m in res.get("additive", set()))
+            for m in q.get("measures") or []]
 
 
 def graph_mapping_problems(query: dict, mapping: dict) -> list[str]:

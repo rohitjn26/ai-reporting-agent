@@ -163,11 +163,38 @@ def test_op_errors_are_explained(rendered):
     assert not rendered
 
 
-def test_chart_summary_quotes_extremes_and_ends():
-    s = agent.chart_summary(["Jan", "Feb", "Mar"], [{"label": "x", "data": [5, None, 2]}])
-    assert s == [{"series": "x", "points": 2, "min": {"label": "Mar", "value": 2},
-                  "max": {"label": "Jan", "value": 5}, "first": {"label": "Jan", "value": 5},
-                  "last": {"label": "Mar", "value": 2}}]
+def test_time_series_summary_has_ends_and_biggest_moves():
+    d = agent.describe_series(["Jan", "Feb", "Mar", "Apr"], {"label": "x", "data": [100, None, 50, 150]},
+                              is_time=True, additive=True)
+    assert d["min"] == {"label": "Mar", "value": 50.0} and d["total"] == 300.0
+    assert d["first"]["label"] == "Jan" and d["change_first_to_last_pct"] == 50.0
+    assert d["biggest_moves"][0] == {"label": "Apr", "from": "Mar", "change_pct": 200.0}
+
+
+def test_category_summary_shares_only_for_additive_measures():
+    labels, data = [f"C{i}" for i in range(7)], [70, 10, 5, 5, 4, 3, 3]
+    d = agent.describe_series(labels, {"label": "rev", "data": data}, is_time=False, additive=True)
+    assert d["top"][0] == {"label": "C0", "value": 70.0, "share_pct": 70.0}
+    assert d["top_share_pct"] == 94.0 and len(d["bottom"]) == 5
+    avg = agent.describe_series(labels, {"label": "avg", "data": data}, is_time=False, additive=False)
+    assert "total" not in avg and "share_pct" not in avg["top"][0] and "top_share_pct" not in avg
+
+
+def test_big_results_carry_a_summary_of_all_rows():
+    out = json.loads(agent.compact_result(Q, _raw(_rows(500)), additive={"s.revenue"}))
+    s = out["summary"][0]
+    assert s["points"] == 500 and s["max"] == {"label": "C499", "value": 4990.0}
+    assert s["total"] == sum(i * 10 for i in range(500))
+    assert "summary" not in json.loads(agent.compact_result(Q, _raw(_rows(3))))   # small: rows are shown
+
+
+def test_monthly_result_is_summarised_as_a_time_series():
+    q = {"measures": ["s.revenue"], "dimensions": [], "filters": [], "limit": 1000, "order": {},
+         "time_dimensions": [{"dimension": "s.created", "granularity": "month"}]}
+    rows = [{"s.created.month": f"{2000 + i // 12}-{i % 12 + 1:02d}-01T00:00:00.000",
+             "s.revenue": str(i)} for i in range(1, 150)]
+    s = json.loads(agent.compact_result(q, _raw(rows)))["summary"][0]
+    assert s["first"]["label"] == "Feb 2000" and "biggest_moves" in s and "total" not in s
 
 
 # ── get_cube_metadata: catalog first, one view on request ─────────────────────

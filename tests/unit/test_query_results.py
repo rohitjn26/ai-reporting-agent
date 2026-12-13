@@ -188,6 +188,12 @@ def test_big_results_carry_a_summary_of_all_rows():
     assert "summary" not in json.loads(agent.compact_result(Q, _raw(_rows(3))))   # small: rows are shown
 
 
+def test_a_result_cut_at_its_limit_has_no_total():
+    out = json.loads(agent.compact_result({**Q, "limit": 500}, _raw(_rows(500)), additive={"s.revenue"}))
+    assert "limit of 500" in out["truncated"]
+    assert "total" not in out["summary"][0] and "share_pct" not in out["summary"][0]["top"][0]
+
+
 def test_monthly_result_is_summarised_as_a_time_series():
     q = {"measures": ["s.revenue"], "dimensions": [], "filters": [], "limit": 1000, "order": {},
          "time_dimensions": [{"dimension": "s.created", "granularity": "month"}]}

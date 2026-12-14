@@ -28,7 +28,7 @@ def test_tool_called_looks_at_the_last_turn_unless_asked():
 def test_date_ranges_must_be_reliable_everywhere():
     good = [turn("x", call("build_query", {"time_dimensions": [{"dimension": "t", "dateRange": "last 2 years"}]}),
                  call("explain_change", {"period": ["2025-11-01", "2025-11-30"]}))]
-    bad = [turn("x", call("explain_change", {"period": "November 2024 to December 2024"}))]
+    bad = [turn("x", call("explain_change", {"period": "November to December"}))]
     assert ok(good, {"type": "date_ranges_reliable"}) and not ok(bad, {"type": "date_ranges_reliable"})
 
 

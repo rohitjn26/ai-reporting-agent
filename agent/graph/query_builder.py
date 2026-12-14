@@ -330,12 +330,33 @@ _NAMED = re.compile(r"^\s*(?:(?P<mon>[a-z]+)\.?,?\s+(?P<my>\d{4})|(?P<ym>\d{4})-
                     r"|q(?P<q>[1-4])\s+(?P<qy>\d{4})|(?P<yq>\d{4})\s+q(?P<q2>[1-4])|(?P<y>\d{4}))\s*$", re.I)
 
 
+_RANGE = re.compile(r"^\s*(?:from\s+)?(?P<a>.+?)\s+(?:to|through|until|-|–)\s+(?P<b>.+?)\s*$", re.I)
+
+
 def named_period(date_range):
-    """A named month / quarter / year ("November 2025", "2025-11", "Q3 2025", "2025") as an
-    ISO pair, which Cube reads exactly; anything else is returned unchanged."""
-    m = _NAMED.match(date_range) if isinstance(date_range, str) else None
-    if not m:
+    """A named month / quarter / year ("November 2025", "2025-11", "Q3 2025", "2025"), or a
+    range of them ("August to October 2024", "Nov 2024 - Q1 2025"), as an ISO pair, which
+    Cube reads exactly; anything else is returned unchanged. In a range the start may
+    borrow the end's year (the year before when its month comes later)."""
+    if not isinstance(date_range, str):
         return date_range
+    if (one := _named_one(date_range)):
+        return one
+    r = _RANGE.match(date_range)
+    end = _named_one(r["b"]) if r else None
+    if not end:
+        return date_range
+    start = _named_one(r["a"])
+    if not start and (mon := _MONTHS.get(r["a"].strip().rstrip(".").lower())):
+        y = int(end[0][:4]) - (mon > int(end[0][5:7]))
+        start = [f"{y:04d}-{mon:02d}-01"]
+    return [start[0], end[1]] if start and start[0] <= end[1] else date_range
+
+
+def _named_one(text: str) -> list[str] | None:
+    m = _NAMED.match(text)
+    if not m:
+        return None
     g = m.groupdict()
     if g["y"]:
         y, first, last = int(g["y"]), 1, 12
@@ -345,7 +366,7 @@ def named_period(date_range):
     else:
         mon = _MONTHS.get((g["mon"] or "").lower()) if g["mon"] else int(g["mm"])
         if not mon or not 1 <= mon <= 12:
-            return date_range
+            return None
         y, first, last = int(g["my"] or g["ym"]), mon, mon
     return [f"{y:04d}-{first:02d}-01", f"{y:04d}-{last:02d}-{calendar.monthrange(y, last)[1]:02d}"]
 

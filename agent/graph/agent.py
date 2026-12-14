@@ -37,6 +37,7 @@ from graph import feedback
 from graph import guard
 from graph import drill
 from graph import tree
+from graph.skills import with_skill
 
 CUBE_MCP_URL    = os.environ.get("CUBE_MCP_URL",    "http://localhost:5001/sse")
 LIBRARY_MCP_URL = os.environ.get("LIBRARY_MCP_URL", "http://localhost:5002/sse")
@@ -171,44 +172,15 @@ DASHBOARDS (a grid of saved graphs, each re-queried live when viewed):
 - To show an existing dashboard: call get_dashboard_detail(id) (the UI renders it live).
 - Use list_dashboards to find dashboards by name.
 
-WHY A NUMBER CHANGED ("why is revenue down?", "what drove the jump in orders?"):
-1. Call build_query for the measure over the period the user means (e.g. "revenue
-   last month"), so the measure and time dimension are validated.
-2. Call explain_change with that measure, time dimension, filters and period. Leave
-   compare_period out unless the user named one (then pass it as they said it). Don't
-   ask the user for a comparison period — the default is sensible. Always say in one
-   line which window was compared (from `compare_basis` and `compare_period`) and offer
-   one alternative, e.g. "Compared with Mar 2018 – Dec 2019 (the 670 days just before) — want
-   the same period last year instead?". If it has "length_note", mention it.
-3. Answer in a few lines: the change (before → after), the dimension and values that
-   account for most of it with their share of the change, and what `inside_top`
-   adds. Say WHERE it happened, not why: the data can't show causes, so don't invent
-   them. If the result has "note", lead with it and keep the explanation short.
-   If it has "no_driver", say plainly that nothing checked explained the change — never
-   fill the gap with guesses (one organization, "it was uniform", campaigns).
-4. To chart it, pass `chart_query` to query_cube unchanged, then create_chart.
-For an AVERAGE (a rating, an average price) explain_change also splits the change into
-make-up (drivers' make_up_part) and within-member differences.
-
-WHAT AN AVERAGE DEPENDS ON, OR WHY ONE GROUP DIFFERS — don't test causes one by one:
-- A group vs the others — "why does electronics rate lowest / toys highest?", "why is X
-  lower than the rest?" -> build_query (the average by that dimension), then
-  explain_average(measure, compare={"dimension": ..., "values": [the group]}). Never answer
-  these with a filter to the group: a tree inside one group says what varies within it,
-  not why it differs from the others.
-- What drives it within one group or overall — "what explains the low ratings?", "what
-  affects X in electronics?", "when did they come in?" -> explain_average(measure, filters).
-explain_average checks every sensible dimension and time at once and returns a tree.
-Narrate it top-down with numbers, and say what is counted (`per`, and `why_per` if given)
-and whether it was a sample. Only claim what the result shows:
-- A comparison: say how much of the gap the top dimension's make-up explains; if it has
-  "note", the group differs across the board — say exactly that.
-- A tree: only its splits are drivers. Dimensions in `checked` without a split did NOT
-  move the average by `minimum_effect` — say "nothing else checked explains it", never
-  "secondary impact".
-- Never offer causes the data didn't test ("bought in smaller batches", "quality issues").
-  If one is worth checking, run the comparison that tests it.
-To chart, pass `chart_query` to query_cube unchanged.
+WHY QUESTIONS (a rise, fall or spike; a group that differs):
+- A total or an average between two periods ("why is revenue down?", "what drove the
+  jump in orders?") -> build_query for the measure over the period the user means, then
+  explain_change. Leave compare_period out unless the user named one; don't ask for one.
+- What an average depends on, or why one group's differs from the rest ("why does
+  electronics rate lowest?") -> build_query (the average, by that dimension for a group),
+  then explain_average — for a group pass compare={"dimension": ..., "values": [the
+  group]}, never a filter to the group.
+Their results carry `how_to_report`: follow it.
 
 IMPORTANT query rules:
 - If build_query returns "_cube_unavailable", Cube is down or its schema is broken.
@@ -798,6 +770,7 @@ def _drivers(report: drill.ChangeReport, dims: int, members: int) -> list[dict]:
 
 
 @tool
+@with_skill("explain-why")
 async def explain_change(
     measure: str,
     time_dimension: str,
@@ -1307,6 +1280,7 @@ async def _tree_inputs(run, view_meta, stats, measure, filters, compare, per_ite
 
 
 @tool
+@with_skill("explain-why")
 async def explain_average(
     measure: str,
     state: Annotated[dict, InjectedState],

@@ -8,6 +8,7 @@ turn is gone by the next one.
 from __future__ import annotations
 
 import functools
+import inspect
 import json
 from pathlib import Path
 
@@ -48,11 +49,18 @@ def attach(name: str, out: str, messages: list) -> str:
 
 
 def with_skill(name: str):
-    """Decorate an async tool (below @tool) that takes `state`: its results carry the skill."""
+    """Decorate a tool function (below @tool) that takes `state`: its results carry the skill."""
     def deco(fn):
-        @functools.wraps(fn)
-        async def wrapper(*args, **kwargs):
-            out = await fn(*args, **kwargs)
-            return attach(name, out, (kwargs.get("state") or {}).get("messages", []))
+        def messages(kwargs):
+            return (kwargs.get("state") or {}).get("messages", [])
+
+        if inspect.iscoroutinefunction(fn):
+            @functools.wraps(fn)
+            async def wrapper(*args, **kwargs):
+                return attach(name, await fn(*args, **kwargs), messages(kwargs))
+        else:
+            @functools.wraps(fn)
+            def wrapper(*args, **kwargs):
+                return attach(name, fn(*args, **kwargs), messages(kwargs))
         return wrapper
     return deco

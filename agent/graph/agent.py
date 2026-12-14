@@ -76,6 +76,9 @@ HARD RULES
 5. Never change the schema unasked. Open edit_cube_config only after the user says yes,
    and commit only after they confirm the staged change.
 6. When a result carries `how_to_report`, follow it.
+7. "Why", "what drives", "what explains" a number -> call explain_change or explain_average
+   straight away (see below). Never break it down by hand with your own queries, and
+   never ask which dimension to check: these tools check every one.
 
 WHICH TOOL
 - Show / chart / how many / which X has the most Y -> build_query -> query_cube ->
@@ -89,7 +92,6 @@ WHICH TOOL
   filters). Why one group differs from the rest ("why does electronics rate lowest?") ->
   build_query by that dimension -> explain_average(compare={"dimension": ...,
   "values": [the group]}) — never a filter to the group.
-  Answer "why" questions with these tools straight away; they check every dimension.
 - Save a chart (only when asked) -> save_graph with the exact query_cube arguments behind
   it. Dashboards -> list_graphs for the real ids -> create_dashboard; show one with
   get_dashboard_detail, find one with list_dashboards.
@@ -1715,10 +1717,15 @@ def create_chart(
         is_time = any(td.get("dimension") == label_dim and td.get("granularity")
                       for td in res["query"].get("time_dimensions") or [])
         additive = (not op and set(mapping.get("series_measures") or []) <= res.get("additive", set())
-                    and len(res["rows"]) < (res["query"].get("limit") or 10_000))
+                    and not _cut_off(res))
         if op:
             if op not in _OPS:
                 return json.dumps({"error": f"op must be one of {list(_OPS)}"})
+            cut = [r for r in (res, _results.get(other_result_id)) if r and _cut_off(r)]
+            if cut:
+                return json.dumps({"error": "Not charted: a result was cut off at its row limit, so a "
+                                            "share or ratio of it would be wrong. Call build_query again "
+                                            "without the per-row dimension (e.g. an id), then retry."})
             if other_result_id:
                 other = stored(other_result_id)
                 m = {**mapping, "series_measures": [x for x in mapping.get("series_measures") or []
@@ -1751,6 +1758,11 @@ _CHART_NOTE = ("Chart rendered in the preview panel. Do NOT mention any URL or l
 
 _OPS = {"share": lambda a, b: a / b * 100, "ratio": lambda a, b: a / b, "difference": lambda a, b: a - b}
 _OP_NAME = {"share": "{a} as % of {b}", "ratio": "{a} ÷ {b}", "difference": "{a} − {b}"}
+
+
+def _cut_off(res: dict) -> bool:
+    """The result stopped at its row limit: rows may be missing."""
+    return len(res["rows"]) >= (res["query"].get("limit") or 10_000)
 
 
 def _combine(op: str, labels: list, a: dict, b_labels: list, b: dict) -> dict:

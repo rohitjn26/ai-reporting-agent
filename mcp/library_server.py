@@ -402,6 +402,9 @@ async def save_graph(
     Call this only when the user explicitly asks to save/keep a chart. Use the
     EXACT arguments from the query_cube call that produced the chart the user is
     looking at, plus a mapping describing how result rows map to the chart.
+    A chart made with create_chart's `op` (a share or ratio of two results) can't be
+    saved as one query: offer to add it as a rate measure first, then save that.
+    Once saved, tell the user the graph's name.
 
     Args:
         name:       Unique human name, e.g. "Revenue by country"
@@ -525,8 +528,9 @@ async def create_dashboard(
 
     Args:
         name:    Dashboard name, e.g. "Sales overview"
-        tiles:   Ordered list of {"graph_id": "<id>", "w": 6, "h": 1}. `w`/`h`
-                 are optional. Examples of intent → sizing:
+        tiles:   Ordered list of {"graph_id": "<id>", "w": 6, "h": 1}. Get the real ids
+                 from list_graphs first (its `cubes` field helps group graphs that
+                 share a cube) — never invent one. `w`/`h` are optional. Examples of intent → sizing:
                    "full width"     -> w = columns
                    "side by side"   -> w = columns / 2 for each
                    "make it tall"   -> h = 2

@@ -76,3 +76,9 @@ def test_every_case_uses_known_checks():
     cases = [json.loads(l) for l in open(Path(checks.__file__).parent / "cases.jsonl") if l.strip()]
     assert len(cases) >= 12
     assert all(s["type"] in checks.CHECKS for c in cases for s in c["checks"])
+
+
+def test_query_uses_a_member():
+    t = [turn("x", call("query_cube", {"measures": ["v.items_avg_freight_per_item"]}))]
+    assert ok(t, {"type": "query_uses", "member": "avg_freight_per_item"})
+    assert not ok(t, {"type": "query_uses", "member": "total_freight"})

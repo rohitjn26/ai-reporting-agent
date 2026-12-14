@@ -1,8 +1,9 @@
 Changing the schema — the steps from here (never skip one):
 
-1. edit_cube_config returned a change: pass its `measures` or `dimensions` to
-   preview_cube_config_update with the config_id, exactly as returned. It is ONE field, not
-   the full list — preview keeps every other field; never re-type the cube's fields. Pass
+1. edit_cube_config has already staged the change ("staged": true, with the preview).
+   If it has "preview_error" (e.g. the SQL doesn't run against the table), fix it from the
+   listed columns and call preview_cube_config_update with the config_id and the fixed
+   `measures` or `dimensions` — ONE field, never the cube's full list. Pass
    remove_measures / remove_dimensions only when the user asked to delete.
    If it returned "rejected", don't preview: follow its instruction.
 2. Say in a line what the preview changes and ask: "Should I commit this to the database?"

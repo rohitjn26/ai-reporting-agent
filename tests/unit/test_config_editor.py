@@ -138,3 +138,41 @@ async def test_the_form_waits_until_the_user_asks(monkeypatch, patch_lib):
     assert out["guard"] == "user_confirmation_required" and not opened
     await _run(asked="ok, go ahead", cube_name="orders", intent="add days to review")
     assert opened
+
+
+class _FakePreview:
+    def __init__(self, reply):
+        self.reply, self.calls = reply, []
+
+    async def ainvoke(self, args):
+        self.calls.append(args)
+        return self.reply
+
+
+_FORM = {"field_type": "measure", "action": "add", "key": "avg_freight",
+         "sql": "freight", "type": "avg", "title": "Average Freight"}
+
+
+async def test_the_change_is_staged_as_soon_as_the_form_is_answered(monkeypatch, patch_lib):
+    _patch_form_answer(monkeypatch, _FORM)
+    preview = _FakePreview(json.dumps({"status": "staged", "diff": "+ avg_freight"}))
+    monkeypatch.setattr(config_editor, "_preview", preview)
+    out = json.loads(await _run(cube_name="orders", intent="add avg freight"))
+    assert preview.calls == [{"config_id": "cfg-123", "measures": {"avg_freight": {
+        "sql": "freight", "type": "avg", "title": "Average Freight"}}}]
+    assert out["staged"] and out["preview"]["diff"] == "+ avg_freight" and "ask" in out["instruction"]
+
+
+async def test_a_preview_that_fails_is_returned_to_fix(monkeypatch, patch_lib):
+    _patch_form_answer(monkeypatch, _FORM)
+    monkeypatch.setattr(config_editor, "_preview", _FakePreview(json.dumps({"error": "Not staged", "columns": ["price"]})))
+    out = json.loads(await _run(cube_name="orders", intent="add avg freight"))
+    assert out["preview_error"]["columns"] == ["price"] and "staged" not in out
+
+
+def test_commit_waits_for_a_yes_after_the_staged_edit():
+    from langchain_core.messages import AIMessage, ToolMessage
+    from graph import agent
+    staged = ToolMessage(content='{"staged": true}', tool_call_id="t", name="edit_cube_config")
+    assert agent.unconfirmed_commit([HumanMessage("add it"), AIMessage(""), staged])
+    assert agent.unconfirmed_commit([HumanMessage("add it"), AIMessage(""), staged, HumanMessage("yes")]) is None

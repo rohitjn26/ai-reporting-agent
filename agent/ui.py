@@ -636,10 +636,14 @@ async def _stream_agent(request: Request, input_, thread_id: str, agent=None, mo
                 # trace; it becomes its own trace for the user's question instead.
                 if name in ("explain_change", "explain_average") and not error:
                     trace_id = None
-                if name == "preview_cube_config_update" and not error:
+                if name in ("preview_cube_config_update", "edit_cube_config") and not error:
                     try:
                         output = event["data"].get("output", "")
                         parsed = json.loads(output.content if hasattr(output, "content") else output)
+                        # edit_cube_config stages the change itself: its preview is nested
+                        parsed = parsed.get("preview", parsed) if name == "edit_cube_config" else parsed
+                        if not isinstance(parsed, dict) or "proposed" not in parsed:
+                            raise ValueError("no preview")
                         yield f"data: {json.dumps({'type': 'config_preview', 'current': parsed.get('current'), 'proposed': parsed.get('proposed'), 'config_id': parsed.get('config_id')})}\n\n"
                     except Exception:
                         pass

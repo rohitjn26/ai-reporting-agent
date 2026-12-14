@@ -133,7 +133,7 @@ async def test_a_comparison_the_user_did_not_ask_for_is_ignored(monkeypatch):
 
 async def test_a_period_written_as_text_is_sent_back(monkeypatch):
     cube = _patch_cube(monkeypatch)
-    out = await _call(_history(BUILT), {**ARGS, "period": "November 2024 to December 2024"})
+    out = await _call(_history(BUILT), {**ARGS, "period": "November to December"})
     assert "explicit dates" in out["error"] and cube.queries == []
 
 

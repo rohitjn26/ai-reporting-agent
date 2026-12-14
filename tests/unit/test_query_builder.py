@@ -282,7 +282,7 @@ def test_and_or_groups_and_named_periods():
                                               {"member": "o.c", "operator": "notSet"}]})
     assert g.model_dump(by_alias=True, exclude_none=True)["or"][1] == {"member": "o.c", "operator": "notSet", "values": []}
     with pytest.raises(qb.ValidationError):
-        qb.TimeDimension.model_validate({"dimension": "o.created_at", "dateRange": "November 2024 to December 2024"})
+        qb.TimeDimension.model_validate({"dimension": "o.created_at", "dateRange": "November to December"})
     assert qb.TimeDimension.model_validate({"dimension": "o.created_at", "dateRange": "last 2 years"})
 
 
@@ -379,7 +379,7 @@ def test_years_in_context_are_commentary_and_all_data_turns_the_check_off():
 @pytest.mark.parametrize("date_range,ok", [
     ("last 2 years", True), ("last 6 months", True), ("this year", True), ("today", True),
     (["2024-11-01", "2024-12-31"], True),
-    ("November 2024 to December 2024", False), ("last two years", False), ("3 months ago", False),
+    ("November to December", False), ("last two years", False), ("3 months ago", False),
     ("2024", False), (["2024-11-01"], False)])
 def test_only_reliable_date_ranges_pass(date_range, ok):
     assert (qb.bad_date_range(date_range) is None) == ok
@@ -387,7 +387,7 @@ def test_only_reliable_date_ranges_pass(date_range, ok):
 
 def test_a_named_period_written_as_text_is_a_problem():
     q = {"measures": ["orders.count"], "time_dimensions": [
-        {"dimension": "orders.created_at", "dateRange": "November 2024 to December 2024"}]}
+        {"dimension": "orders.created_at", "dateRange": "November to December"}]}
     assert any("explicit dates" in p for p in qb.validate_query(q, META))
 
 
@@ -400,6 +400,12 @@ def test_a_named_period_written_as_text_is_a_problem():
     ("2025", ["2025-01-01", "2025-12-31"]),
     ("last 2 years", "last 2 years"),
     ("Smarch 2025", "Smarch 2025"),
+    ("November 2024 to December 2024", ["2024-11-01", "2024-12-31"]),
+    ("August to October 2024", ["2024-08-01", "2024-10-31"]),
+    ("from Nov to Feb 2025", ["2024-11-01", "2025-02-28"]),
+    ("Q4 2024 - Q1 2025", ["2024-10-01", "2025-03-31"]),
+    ("2025 to 2024", "2025 to 2024"),
+    ("November to December", "November to December"),   # no year: still rejected
     (["2025-01-01", "2025-01-31"], ["2025-01-01", "2025-01-31"]),
 ])
 def test_named_periods_become_iso_dates(text, expected):

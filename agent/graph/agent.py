@@ -96,6 +96,10 @@ When the user asks for a chart or data insight:
    - "_reads_as" says in plain words what the query returns. Before running it, check it
      against what the user asked; when you answer, describe the result in those words —
      never as the thing the user asked for if the two differ.
+   - If it has "_share_of", the user asked for a share: this query is the part. Call
+     build_query for `_share_of` (the whole), run both with query_cube, and chart with
+     create_chart(op="share", result_id=<part>, other_result_id=<whole>). Answer from its
+     summary, then offer to save the share as a rate (suggested_rate_condition).
    - If the result contains "_validation_problems", the request cannot be fully mapped to
      existing fields. Do NOT guess — tell the user what's missing and offer to add it
      (see the add-field flow below).
@@ -209,8 +213,8 @@ dimension that does NOT exist in the schema):
      with this flag. A measure's sql is a column or row expression — never COUNT()/SUM().
    - suggested_rate_condition: for a share / rate / "% of X that Y" — the SQL condition
      that is true for a counted row of this cube (EXISTS (...) when it depends on another
-     table). Code writes the measure (% of rows). Offer this when the share is missing;
-     a saved rate can be filtered, broken down and explained, a one-off `op` can't.
+     table). Code writes the measure (% of rows). Offer it after answering a share with
+     `op`: a saved rate can be filtered, broken down and explained, a one-off `op` can't.
    The form will open pre-filled — the user can review and adjust before applying.
 
 When the user asks to MODIFY an existing cube config, use this exact flow — never skip steps:
@@ -817,7 +821,8 @@ async def explain_change(
     if problem:
         return json.dumps({"error": problem, "guard": "build_query_required"})
     period, compare_period = qb.named_period(period), qb.named_period(compare_period)
-    for name, dr in (("period", period), ("compare_period", compare_period)):
+    before = qb.periods_before(compare_period)   # "the 10 months before": placed once the period is known
+    for name, dr in (("period", period), ("compare_period", None if before else compare_period)):
         if (why := qb.bad_date_range(dr)):
             return json.dumps({"error": f"{name}: {why}"})
     # the model sometimes invents a comparison window; use one only if the user asked for it
@@ -842,7 +847,8 @@ async def explain_change(
         distances, col_stats = await drill_context(client, measure, view_meta)
         try:
             current = await resolve(period)
-            asked = await resolve(compare_period) if compare_period else None
+            asked = (qb.window_before(current[0], *before) if before and compare_period
+                     else await resolve(compare_period) if compare_period else None)
             # the user's window as asked; only one that overlaps the period is replaced
             if asked is not None and asked[1] < current[0]:
                 previous, basis = asked, "the period you asked for"

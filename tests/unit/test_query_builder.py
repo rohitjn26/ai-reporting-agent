@@ -413,3 +413,25 @@ def test_named_periods_become_iso_dates(text, expected):
     if isinstance(expected, list):
         td = qb.TimeDimension(dimension="v.d", dateRange=text)
         assert td.dateRange == expected
+
+
+@pytest.mark.parametrize("text,start,expected", [
+    ("the 10 months before", "2024-11-01", ["2024-01-01", "2024-10-31"]),
+    ("the quarter before", "2025-01-01", ["2024-10-01", "2024-12-31"]),
+    ("2 years prior", "2024-03-01", ["2022-03-01", "2024-02-29"]),
+    ("the 4 weeks before", "2024-11-29", ["2024-11-01", "2024-11-28"]),
+])
+def test_a_window_before_the_period_is_placed_by_code(text, start, expected):
+    assert qb.window_before(start, *qb.periods_before(text)) == expected
+
+
+def test_periods_before_only_reads_that_shape():
+    assert qb.periods_before("last 10 months") is None and qb.periods_before(["2024-01-01"]) is None
+
+
+def test_a_share_returns_the_part_and_names_the_whole():
+    llm = FakeLLM(qb.CubeQuery(measures=["orders.count"], filters=[
+        {"member": "orders.status", "operator": "equals", "values": ["late"]}],
+        share_of="all orders by country", dimensions=["orders.country"]))
+    q = qb.build_query("share of late orders by country", META, llm=llm)
+    assert q["_share_of"] == "all orders by country" and "_validation_problems" not in q

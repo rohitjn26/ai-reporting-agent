@@ -33,6 +33,7 @@ import json
 import os
 import calendar
 import re
+from datetime import date, timedelta
 from functools import lru_cache
 from typing import Any, Callable, Literal, Optional, Union
 
@@ -142,6 +143,13 @@ class CubeQuery(BaseModel):
     reads_as: str = Field(default="", description=(
         "One plain sentence saying what this query's result shows, e.g. 'Average "
         "response time in days for each review score'. Describe the query, not the request."))
+    # a share of two countable things: this query is the part; the whole is built next and
+    # create_chart's op="share" divides them — so a share is not "missing"
+    share_of: Optional[str] = Field(default=None, description=(
+        "Only when the request is a share / % / ratio of two things the schema can count or "
+        "sum ('share of orders with a split payment, by month'): build the query for the part "
+        "and describe the whole here in the user's words, with the same grouping and window "
+        "('all orders by month'). The share itself then does not go in `missing`."))
     # parts of the request no schema member covers — reported, never substituted
     missing: list[str] = Field(default_factory=list, description=(
         "Parts of the request that no measure or dimension in the schema covers, in the "
@@ -216,8 +224,11 @@ Rules:
   the request: if they differ in what is counted, grouped or compared, the gap belongs in
   `missing` (e.g. a distribution of a value that exists only as a measure, since measures
   can't be grouped by).
+- A share / % / ratio of two things the schema can count or sum: query the part and put
+  the whole in `share_of` — not in `missing`.
 - If part of the request has no matching member — e.g. a difference between two dates,
-  a ratio, or a field that isn't listed — name that part in `missing`. Never substitute
+  a ratio of things the schema can't count, or a field that isn't listed — name that part
+  in `missing`. Never substitute
   a different member that merely sounds related; a wrong answer is worse than none.
 Return only the query."""
 
@@ -369,6 +380,30 @@ def _named_one(text: str) -> list[str] | None:
             return None
         y, first, last = int(g["my"] or g["ym"]), mon, mon
     return [f"{y:04d}-{first:02d}-01", f"{y:04d}-{last:02d}-{calendar.monthrange(y, last)[1]:02d}"]
+
+
+_BEFORE = re.compile(r"^\s*(?:the\s+)?(?:(\d+)\s+)?(day|week|month|quarter|year)s?\s+(?:just\s+)?"
+                     r"(?:before|prior|earlier)\s*$", re.I)
+_UNIT_MONTHS = {"month": 1, "quarter": 3, "year": 12}
+
+
+def periods_before(text) -> tuple[int, str] | None:
+    """"the 10 months before" / "the quarter before" -> (10, "month") / (1, "quarter"): a
+    window that only makes sense next to the period it precedes, so code places it."""
+    m = _BEFORE.match(text) if isinstance(text, str) else None
+    return (int(m[1] or 1), m[2].lower()) if m else None
+
+
+def window_before(start: str, n: int, unit: str) -> list[str]:
+    """The n units ending the day before `start` (ISO), as an ISO pair."""
+    s = date.fromisoformat(start[:10])
+    if unit in _UNIT_MONTHS:
+        k = s.year * 12 + s.month - 1 - n * _UNIT_MONTHS[unit]
+        y, mo = divmod(k, 12)
+        frm = date(y, mo + 1, min(s.day, calendar.monthrange(y, mo + 1)[1]))
+    else:
+        frm = s - timedelta(days=n * (7 if unit == "week" else 1))
+    return [frm.isoformat(), (s - timedelta(days=1)).isoformat()]
 
 
 def bad_date_range(date_range) -> str | None:
@@ -660,6 +695,8 @@ def build_query(
     # which view the router picked and why — for the query plan card
     if result is not None and result.reads_as:
         query["_reads_as"] = result.reads_as
+    if result is not None and result.share_of and not problems:
+        query["_share_of"] = result.share_of
     if view_meta:
         query["_view"] = view_meta[0].get("name")
         query["_view_reason"] = view_reason

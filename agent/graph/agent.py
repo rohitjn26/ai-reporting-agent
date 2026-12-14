@@ -31,6 +31,7 @@ from chart.renderer import render_chart
 from chart.replay import (apply_mapping, build_table_grid, format_time_value, member_title,
                           normalize_mapping, row_key)
 from chart.server import serve_chart
+from graph import config_editor
 from graph.config_editor import LIBRARY_API, edit_cube_config
 from graph import query_builder as qb
 from graph import feedback
@@ -164,7 +165,7 @@ IMPORTANT query rules:
   after rollback_cube_config.
 
 CHANGING THE SCHEMA ("add a field", "rename X", "change the SQL of Y"): call
-edit_cube_config(cube_name, intent) — it opens a form and returns the change. Its result
+edit_cube_config(cube_name, intent) — it opens a form and stages the change. Its result
 carries `how_to_report` with the steps after it (preview, confirm, commit): follow them.
 
 To UNDO a committed change ("revert", "roll back", "undo that"), call
@@ -1634,7 +1635,8 @@ def unconfirmed_commit(messages: list) -> str | None:
     for m in reversed(messages or []):
         if isinstance(m, HumanMessage) and not _is_summary(m):
             return None
-        if isinstance(m, ToolMessage) and m.name == "preview_cube_config_update":
+        # edit_cube_config stages (previews) the change itself
+        if isinstance(m, ToolMessage) and m.name in ("preview_cube_config_update", "edit_cube_config"):
             return ("Not committed: the user hasn't confirmed this change yet. Tell them in a "
                     "line what the preview changes and ask whether to commit it; call "
                     "commit_cube_config_update only after they say yes.")
@@ -2010,6 +2012,8 @@ async def build_agent():
     # preview tests a new field's SQL against the table before staging it
     mcp_tools = [checked_preview(t) if t.name == "preview_cube_config_update" else t for t in mcp_tools]
     by_name = {t.name: t for t in mcp_tools}
+    if "preview_cube_config_update" in by_name:
+        config_editor.use_preview(by_name["preview_cube_config_update"])
     if {"commit_cube_config_update", "reload_cube_schema", "rollback_cube_config"} <= by_name.keys():
         commit = safe_commit(by_name["commit_cube_config_update"], by_name["reload_cube_schema"],
                              by_name["rollback_cube_config"])

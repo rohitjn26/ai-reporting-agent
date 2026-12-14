@@ -20,6 +20,15 @@ from graph.skills import with_skill
 
 LIBRARY_API = os.environ.get("LIBRARY_API_URL", "http://localhost:3001")
 
+# The agent's preview tool (checked_preview), set by build_agent: the change is staged as
+# soon as the form is answered, so the model can't skip the preview and go to commit.
+_preview = None
+
+
+def use_preview(tool) -> None:
+    global _preview
+    _preview = tool
+
 
 async def _lib_get(path: str) -> dict:
     async with httpx.AsyncClient(timeout=10) as c:
@@ -164,12 +173,27 @@ async def edit_cube_config(
         # over everything up to each time bucket
         spec["rolling_window"] = {"trailing": "unbounded"}
 
-    return json.dumps({
+    group = "measures" if field_type == "measure" else "dimensions"
+    change = {
         "config_id":   config_id,
         "cube_name":   cube_name,
         "field_type":  field_type,
         "field_key":   key,
         "action":      action,
         # a change, not the full list — preview merges it into the existing fields
-        ("measures" if field_type == "measure" else "dimensions"): {key: spec},
-    }, indent=2)
+        group: {key: spec},
+    }
+    if _preview is None:
+        return json.dumps(change, indent=2)
+    staged = await _preview.ainvoke({"config_id": config_id, group: {key: spec}})
+    try:
+        staged = json.loads(staged)
+    except (TypeError, ValueError):
+        pass
+    if isinstance(staged, dict) and staged.get("error"):
+        # e.g. the SQL doesn't run against the table: the model fixes it and previews again
+        return json.dumps({**change, "preview_error": staged}, indent=2)
+    return json.dumps({**change, "staged": True, "preview": staged,
+                       "instruction": "Staged, not saved. Tell the user in a line what changes "
+                                      "(and anything in also_added), then ask whether to commit it."},
+                      indent=2, default=str)

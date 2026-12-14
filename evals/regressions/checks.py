@@ -52,12 +52,15 @@ def tool_not_called(trace, spec, truth):
 
 def date_ranges_reliable(trace, spec, truth):
     """Every dateRange / period reaching Cube is ISO dates or relative text Cube reads right
-    (named months / quarters / years are turned into ISO dates by code first)."""
+    (named months / quarters / years, and a compare_period like "the 10 months before",
+    are turned into ISO dates by code first)."""
     bad = []
     for c in _calls(trace, {**spec, "any_turn": True}):
         a = c["args"] or {}
         ranges = [td.get("dateRange") for td in a.get("time_dimensions") or [] if isinstance(td, dict)]
-        ranges += [a.get("period"), a.get("compare_period")]
+        ranges.append(a.get("period"))
+        if not qb.periods_before(a.get("compare_period")):
+            ranges.append(a.get("compare_period"))
         bad += [f"{c['name']}: {r!r}" for r in ranges if r is not None and qb.bad_date_range(qb.named_period(r))]
     return not bad, "; ".join(bad) or "all reliable"
 

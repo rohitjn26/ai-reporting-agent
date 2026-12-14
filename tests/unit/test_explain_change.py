@@ -6,6 +6,7 @@ from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.prebuilt import ToolNode
 
 from graph import agent
+from graph import query_builder as qb
 from test_drill import FACTS, META, fake_cube
 
 BUILT = {"measures": ["sales.revenue"],
@@ -145,3 +146,11 @@ async def test_an_empty_period_says_where_the_data_is(monkeypatch):
     monkeypatch.setattr(agent, "_data_span", span)
     out = await _call(_history(BUILT), {**ARGS, "period": ["2025-01-01", "2025-01-31"]})
     assert "No data between" in out["error"] and "2026-02 to 2026-03" in out["error"]
+
+
+async def test_the_n_months_before_is_placed_next_to_the_period(monkeypatch):
+    _patch_cube(monkeypatch)
+    out = await _call(_history(BUILT, ask="why is revenue down compared to the 2 months before?"),
+                      {**ARGS, "compare_period": "the 2 months before"})
+    assert out["compare_period"] == qb.window_before(out["period"][0], 2, "month")
+    assert out["compare_basis"] == "the period you asked for"

@@ -118,18 +118,8 @@ When the user asks for a chart or data insight:
    orders") is create_chart's `op` — never compute it yourself.
 
 Supported chart types: bar, line, pie, doughnut, table.
-Always call create_chart at the end — the user expects a visual result.
-query_cube shows you every row only for small results; for big ones you see a preview
-and row_count. Never summarise, bucket or total rows you cannot see — if the user needs
-a rollup, call build_query again for an aggregated query.
-Quote percentages, ratios ("after_vs_before": 2.72 = 2.7x) and shares from tool results;
-never compute your own.
-Describe exactly what the result and chart contain — when describing a series, take its
-lowest and highest values from the rows themselves (e.g. "$3.1M-$10.8M, peaking in Nov"). If they cover more than the user
-asked (all years when they asked for the last 2), don't describe the subset as if the
-chart showed it — call build_query again with the right range and chart that. Keep what
-the data shows apart from outside explanations: "orders double in Nov-Dec while freight
-per order stays flat" is data; "holiday shopping" is a guess — leave it out.
+Always call create_chart at the end — the user expects a visual result. Its result carries
+`how_to_report`: follow it. Quote numbers from tool results; never compute your own.
 
 Sometimes no existing measure or dimension gives what the user asked for (a bucket such
 as "0-5 / 6-10 / 26+", a category, a calculation that create_chart's `op` can't do).
@@ -1781,6 +1771,7 @@ def safe_commit(mcp_commit, reload_tool, rollback_tool):
 
 
 @tool
+@with_skill("charts")
 def create_chart(
     chart_type: str,
     result_id: str,
@@ -1788,6 +1779,7 @@ def create_chart(
     title: str = "",
     op: str = "",
     other_result_id: str = "",
+    state: Annotated[dict, InjectedState] = None,
 ) -> str:
     """
     Render a Chart.js chart (or an HTML table) in the UI's preview panel from a

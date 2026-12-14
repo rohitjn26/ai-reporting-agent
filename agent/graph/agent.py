@@ -179,7 +179,9 @@ DASHBOARDS (a grid of saved graphs, each re-queried live when viewed):
 WHY QUESTIONS (a rise, fall or spike; a group that differs):
 - A total or an average between two periods ("why is revenue down?", "what drove the
   jump in orders?") -> build_query for the measure over the period the user means, then
-  explain_change. Leave compare_period out unless the user named one; don't ask for one.
+  explain_change. If the user named the window to compare with ("from October to
+  November", "vs last year"), pass it as compare_period, as they said it; otherwise
+  leave it out and don't ask for one.
 - What an average depends on, or why one group's differs from the rest ("why does
   electronics rate lowest?") -> build_query (the average, by that dimension for a group),
   then explain_average — for a group pass compare={"dimension": ..., "values": [the
@@ -797,7 +799,8 @@ async def explain_change(
         period: the period the user asks about, as a Cube dateRange: "last month",
                 "this week", or ["2026-09-01", "2026-09-30"]
         compare_period: what to compare against — ONLY when the user named it ("vs
-                        last year", "compared to Q2"); it is then used as asked. Omit it
+                        last year", "compared to Q2", "from October to November" ->
+                        period November, compare_period October); it is then used as asked. Omit it
                         otherwise: up to ~3 months the default is the same days of the
                         week, whole weeks earlier; longer periods compare with the equally
                         long window just before. `compare_basis` says which was used.
@@ -1859,7 +1862,8 @@ def create_chart(
         return json.dumps({"error": "Bad mapping for this result:", "details": e.args[0]})
     html = render_chart(chart_type, labels, datasets, title, None, None)
     serve_chart(html, open_browser=True)
-    return json.dumps({"rendered": True, "summary": [describe_series(labels, d, is_time, additive) for d in datasets], "note": _CHART_NOTE},
+    return json.dumps({"rendered": True, "summary": [describe_series(labels, d, is_time, additive, in_points=op == "share")
+                                  for d in datasets], "note": _CHART_NOTE},
                       default=str)
 
 
@@ -1895,10 +1899,12 @@ def _pct(new, old):
     return round((new - old) / abs(old) * 100, 1) if old else None
 
 
-def describe_series(labels: list, d: dict, is_time: bool, additive: bool, top: int = 5) -> dict:
+def describe_series(labels: list, d: dict, is_time: bool, additive: bool, top: int = 5,
+                    in_points: bool = False) -> dict:
     """What code can say about one series, so the model quotes numbers instead of reading
     them off rows (it may see only a preview). Time series: ends, overall change and the
-    biggest moves between neighbouring points. Others: top / bottom items, and for an
+    biggest moves between neighbouring points (in percentage points when the series is
+    itself a percentage, `in_points` — "+2.2 pts", not "+14.6%"). Others: top / bottom items, and for an
     additive measure the total, each top item's share and the top items' combined share."""
     pts = [(str(l), x) for l, v in zip(labels, d["data"]) if (x := _num_or_none(v)) is not None]
     out = {"series": d["label"], "points": len(pts)}
@@ -1911,10 +1917,11 @@ def describe_series(labels: list, d: dict, is_time: bool, additive: bool, top: i
         out["total"] = _round(total)
     if is_time:
         out["first"], out["last"] = r(pts[0]), r(pts[-1])
-        out["change_first_to_last_pct"] = _pct(pts[-1][1], pts[0][1])
-        moves = [{"label": b[0], "from": a[0], "change_pct": c}
-                 for a, b in zip(pts, pts[1:]) if (c := _pct(b[1], a[1])) is not None]
-        out["biggest_moves"] = sorted(moves, key=lambda m: -abs(m["change_pct"]))[:3]
+        change, key = ((lambda new, old: round(new - old, 2)), "change_pts") if in_points else (_pct, "change_pct")
+        out[f"{key.replace('change', 'change_first_to_last')}"] = change(pts[-1][1], pts[0][1])
+        moves = [{"label": b[0], "from": a[0], key: c}
+                 for a, b in zip(pts, pts[1:]) if (c := change(b[1], a[1])) is not None]
+        out["biggest_moves"] = sorted(moves, key=lambda m: -abs(m[key]))[:3]
     elif len(pts) > 1:
         ranked = sorted(pts, key=lambda p: -p[1])
         share = (lambda x: round(x / total * 100, 1)) if total else None

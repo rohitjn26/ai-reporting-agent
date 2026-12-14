@@ -8,9 +8,12 @@ and submits a JSON object. The tool parses that and returns just that
 one field as a change for preview_cube_config_update, which merges it into
 the existing config — so nothing else can be dropped along the way.
 """
-import json, os
+import json, os, re
+from typing import Annotated
 import httpx
+from langchain_core.messages import HumanMessage
 from langchain_core.tools import tool
+from langgraph.prebuilt import InjectedState
 from langgraph.types import interrupt
 
 LIBRARY_API = os.environ.get("LIBRARY_API_URL", "http://localhost:3001")
@@ -23,6 +26,24 @@ async def _lib_get(path: str) -> dict:
         return r.json()
 
 
+# shortcut: word match on the user's latest message; fails open ("how did X change?"
+# passes) — upgrade to a classifier if traces show forms opened unasked.
+_ASKS_FOR_CHANGE = re.compile(
+    r"\b(?:add|create|edit|change|modify|rename|update|remove|delete|fix|correct|save|"
+    r"yes|yeah|yep|sure|ok|okay|go\s+ahead|do\s+it)\b", re.I)
+
+
+def unasked_edit(messages: list) -> str | None:
+    """Why the form must not open yet: the user's latest message neither asks for a schema
+    change nor agrees to one (e.g. it's the data question whose field is missing)."""
+    latest = next((m.content for m in reversed(messages or []) if isinstance(m, HumanMessage)
+                   and isinstance(m.content, str)), None)
+    if latest is None or _ASKS_FOR_CHANGE.search(latest):
+        return None
+    return ("Not opened: the user hasn't asked to change the schema. Tell them what's "
+            "missing and ask whether to add it; call edit_cube_config only after they say yes.")
+
+
 def rate_sql(condition: str) -> str:
     """A rate as an avg measure: 100 for a row where the condition holds, else 0 — so the
     average is the % of rows, and it filters, breaks down and explains like any average."""
@@ -33,6 +54,7 @@ def rate_sql(condition: str) -> str:
 async def edit_cube_config(
     cube_name: str,
     intent: str,
+    state: Annotated[dict, InjectedState],
     suggested_field_type: str = "",
     suggested_key: str = "",
     suggested_sql: str = "",
@@ -65,6 +87,8 @@ async def edit_cube_config(
                               "{CUBE}.status = 'late'", or EXISTS (...) when it depends on
                               another table; the measure SQL is written for you.
     """
+    if (problem := unasked_edit(state.get("messages", []))):
+        return json.dumps({"error": problem, "guard": "user_confirmation_required"})
     if suggested_rate_condition:
         suggested_field_type, suggested_type = "measure", "avg"
         suggested_sql = rate_sql(suggested_rate_condition)

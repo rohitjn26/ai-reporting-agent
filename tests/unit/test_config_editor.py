@@ -8,6 +8,7 @@ isolation, without a running library API or a LangGraph runtime.
 import json
 
 import pytest
+from langchain_core.messages import HumanMessage
 
 from graph import config_editor
 
@@ -36,8 +37,9 @@ def _patch_form_answer(monkeypatch, answer):
     monkeypatch.setattr(config_editor, "interrupt", lambda payload: answer)
 
 
-async def _run(**kwargs):
-    return await config_editor.edit_cube_config.ainvoke(kwargs)
+async def _run(asked="yes please add it", **kwargs):
+    return await config_editor.edit_cube_config.ainvoke(
+        {"state": {"messages": [HumanMessage(asked)]}, **kwargs})
 
 
 async def test_unknown_cube_returns_error_with_available_names(monkeypatch, patch_lib):
@@ -126,3 +128,13 @@ async def test_a_rate_condition_prefills_an_avg_measure(monkeypatch, patch_lib):
                suggested_rate_condition=" {CUBE}.status = 'late' ")
     assert seen["suggested_field_type"] == "measure" and seen["suggested_type"] == "avg"
     assert seen["suggested_sql"] == "CASE WHEN ({CUBE}.status = 'late') THEN 100.0 ELSE 0 END"
+
+
+async def test_the_form_waits_until_the_user_asks(monkeypatch, patch_lib):
+    opened = []
+    monkeypatch.setattr(config_editor, "interrupt", lambda p: opened.append(p) or {"rejected": True})
+    out = json.loads(await _run(asked="What is the average number of days between an order and its review?",
+                                cube_name="orders", intent="add days to review"))
+    assert out["guard"] == "user_confirmation_required" and not opened
+    await _run(asked="ok, go ahead", cube_name="orders", intent="add days to review")
+    assert opened

@@ -25,10 +25,11 @@ def test_not_added_to_errors_or_plain_text():
 
 
 def test_decorated_tools_keep_their_schema():
-    for t in (agent.explain_change, agent.explain_average, agent.create_chart):
+    from graph import config_editor
+    for t in (agent.explain_change, agent.explain_average, agent.create_chart, config_editor.edit_cube_config):
         seen = t.tool_call_schema.model_json_schema()["properties"]   # what the model sees
         assert "state" not in seen
-        assert "measure" in seen or "result_id" in seen
+        assert {"measure", "result_id", "cube_name"} & set(seen)
 
 
 def test_the_prompt_no_longer_carries_the_why_narration():
@@ -51,3 +52,9 @@ def test_a_chart_result_carries_the_charts_skill_once_per_turn(monkeypatch):
         HumanMessage("chart it"), AIMessage(""), _result(first)]}})
     assert "how_to_report" not in json.loads(again)
     assert "holiday shopping" not in agent.SYSTEM_PROMPT
+
+
+def test_the_config_steps_live_in_the_skill():
+    assert "Should I commit this to the database?" in skills.text("config-edit")
+    assert "Should I commit this" not in agent.SYSTEM_PROMPT
+    assert "%%SAVE_OFFER%%" in agent.SYSTEM_PROMPT   # the offer comes before any tool call

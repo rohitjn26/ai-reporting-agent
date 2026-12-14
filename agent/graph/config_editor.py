@@ -16,6 +16,8 @@ from langchain_core.tools import tool
 from langgraph.prebuilt import InjectedState
 from langgraph.types import interrupt
 
+from graph.skills import with_skill
+
 LIBRARY_API = os.environ.get("LIBRARY_API_URL", "http://localhost:3001")
 
 
@@ -51,6 +53,7 @@ def rate_sql(condition: str) -> str:
 
 
 @tool
+@with_skill("config-edit")
 async def edit_cube_config(
     cube_name: str,
     intent: str,
@@ -75,17 +78,24 @@ async def edit_cube_config(
         cube_name:            name of the cube to edit (e.g. "orders")
         intent:               what the user wants to change, in plain English
         suggested_field_type: pre-fill form — "measure" or "dimension"
-        suggested_key:        pre-fill form — snake_case field name
-        suggested_sql:        pre-fill form — best-guess SQL expression
-        suggested_type:       pre-fill form — aggregation or dimension type
+        suggested_key:        pre-fill form — snake_case name from the user's request
+        suggested_sql:        pre-fill form — a SQL expression over the cube's base table
+                              columns, e.g. for "bi-month": CASE WHEN EXTRACT(MONTH FROM
+                              created_at) IN (1,2) THEN 'Jan-Feb' ... A measure's sql is a
+                              column or row expression — never COUNT() / SUM().
+        suggested_type:       pre-fill form — "string" for a grouping dimension, "sum" for
+                              revenue-like measures, etc.
         suggested_title:      pre-fill form — human-readable display title
-        suggested_running_total: pre-fill form — a cumulative / running total
-                              over time (count or sum with an unbounded window)
+        suggested_running_total: pre-fill form — true for "cumulative" / "running total" /
+                              "so far": there is no cumulative type, so use type count (sql:
+                              the primary key) or sum with this flag
         suggested_rate_condition: pre-fill a RATE — the % of this cube's rows where a SQL
                               condition holds ("share of orders with a split payment").
                               Give just the condition on one row, e.g.
                               "{CUBE}.status = 'late'", or EXISTS (...) when it depends on
-                              another table; the measure SQL is written for you.
+                              another table; the measure SQL is written for you. Offer
+                              it after answering a share with create_chart's op: a saved
+                              rate can be filtered, broken down and explained.
     """
     if (problem := unasked_edit(state.get("messages", []))):
         return json.dumps({"error": problem, "guard": "user_confirmation_required"})

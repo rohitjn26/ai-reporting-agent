@@ -122,6 +122,13 @@ def views_used(trace, spec, truth):
     return bool(views) and all(v == spec["view"] for v in views), f"views: {views}"
 
 
+def query_uses(trace, spec, truth):
+    """A query_cube of the turn used this member (e.g. a field the conversation added)."""
+    used = [m for c in _calls(trace, spec, "query_cube") for k in ("measures", "dimensions")
+            for m in (c["args"] or {}).get(k) or []]
+    return any(spec["member"] in m for m in used), f"members used: {sorted(set(used))}"
+
+
 def compare_period_is(trace, spec, truth):
     """explain_change compared against exactly this window."""
     got = [o.get("compare_period") for c in _calls(trace, spec, "explain_change") if (o := _json(c["output"]))]
@@ -131,7 +138,7 @@ def compare_period_is(trace, spec, truth):
 CHECKS = {f.__name__: f for f in (tool_called, tool_not_called, date_ranges_reliable, query_rows,
                                   no_typed_chart_data, no_phrases, answer_mentions,
                                   answer_percents_within, answer_number_near, max_tool_errors,
-                                  views_used, compare_period_is)}
+                                  views_used, query_uses, compare_period_is)}
 
 
 def check(trace: list[dict], spec: dict, truth: dict) -> tuple[bool, str]:

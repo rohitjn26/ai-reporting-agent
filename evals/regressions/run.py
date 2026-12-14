@@ -57,15 +57,18 @@ def _text(content) -> str:
 
 
 async def replay(agent, case: dict) -> tuple[list[dict], float, float]:
-    """Run the case's turns in one fresh thread -> (trace, dollars, seconds)."""
+    """Run the case's turns in one fresh thread -> (trace, dollars, seconds). A turn is a
+    user message, or {"form": {...}}: the answer to the form the agent paused on."""
     from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
+    from langgraph.types import Command
     from graph import pricing
     config = {"configurable": {"thread_id": f"regress-{uuid.uuid4().hex}"}, "recursion_limit": 40}
     cost, start, trace = pricing.RequestCost(), time.time(), []
     for user in case["turns"]:
         before = len((await agent.aget_state(config)).values.get("messages", []))
-        async for ev in agent.astream_events({"messages": [HumanMessage(content=user)]},
-                                             config=config, version="v2"):
+        inp = (Command(resume=json.dumps(user["form"])) if isinstance(user, dict)
+               else {"messages": [HumanMessage(content=user)]})
+        async for ev in agent.astream_events(inp, config=config, version="v2"):
             if ev["event"] == "on_chat_model_end":
                 out = ev["data"].get("output")
                 meta = getattr(out, "response_metadata", None) or {}
@@ -78,7 +81,8 @@ async def replay(agent, case: dict) -> tuple[list[dict], float, float]:
                  for m in new if isinstance(m, AIMessage) for tc in (m.tool_calls or [])]
         answer = next((_text(m.content) for m in reversed(new) if isinstance(m, AIMessage)
                        and not m.tool_calls and _text(m.content).strip()), "")
-        trace.append({"user": user, "answer": answer, "calls": calls})
+        trace.append({"user": user if isinstance(user, str) else "[form] " + json.dumps(user["form"]),
+                      "answer": answer, "calls": calls})
     return trace, cost.dollars, time.time() - start
 
 
@@ -101,7 +105,24 @@ async def run(cases: list[dict], repeat: int, concurrency: int) -> list[dict]:
             return {"case": case["id"], "run": i, "dollars": dollars, "seconds": round(secs, 1),
                     "error": err, "checks": results, "trace": trace}
 
-    return await asyncio.gather(*(one(c, i) for c in cases for i in range(repeat)))
+    # cases that change the schema run alone, after the rest, and the dataset's configs are
+    # restored after each — other cases must not see (or race with) a half-made change
+    shared = [c for c in cases if not c.get("changes_schema")]
+    results = list(await asyncio.gather(*(one(c, i) for c in shared for i in range(repeat))))
+    for c in (c for c in cases if c.get("changes_schema")):
+        for i in range(repeat):
+            try:
+                results.append(await one(c, i))
+            finally:
+                await restore_dataset()
+    return results
+
+
+async def restore_dataset() -> None:
+    """Put the test dataset's cube and view configs back as dataset.py defines them."""
+    import dataset
+    await asyncio.to_thread(dataset.publish_library, dataset.cube_configs())
+    await dataset.reload_cube()
 
 
 def report(results: list[dict], verbose: bool) -> float:

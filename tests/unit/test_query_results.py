@@ -171,6 +171,13 @@ def test_time_series_summary_has_ends_and_biggest_moves():
     assert d["biggest_moves"][0] == {"label": "Apr", "from": "Mar", "change_pct": 200.0}
 
 
+def test_moves_of_a_share_are_in_points():
+    d = agent.describe_series(["Jul", "Aug"], {"label": "share", "data": [14.7, 16.9]},
+                              is_time=True, additive=False, in_points=True)
+    assert d["biggest_moves"] == [{"label": "Aug", "from": "Jul", "change_pts": 2.2}]
+    assert d["change_first_to_last_pts"] == 2.2 and "change_first_to_last_pct" not in d
+
+
 def test_category_summary_shares_only_for_additive_measures():
     labels, data = [f"C{i}" for i in range(7)], [70, 10, 5, 5, 4, 3, 3]
     d = agent.describe_series(labels, {"label": "rev", "data": data}, is_time=False, additive=True)

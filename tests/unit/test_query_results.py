@@ -155,6 +155,12 @@ def test_ratio_of_two_measures_in_one_result(rendered):
     assert rendered[0][2][0]["data"] == [12.5]
 
 
+def test_op_refuses_a_result_cut_off_at_its_limit(rendered):
+    part = json.loads(agent.compact_result({**Q, "limit": 3}, _raw(_rows(3))))["result_id"]
+    whole = json.loads(agent.compact_result(Q, _raw(_rows(3))))["result_id"]
+    assert "cut off" in _bar(result_id=part, op="share", other_result_id=whole)["error"] and not rendered
+
+
 def test_op_errors_are_explained(rendered):
     rid = json.loads(agent.compact_result(Q, _raw(_rows(3))))["result_id"]
     assert "op must be" in _bar(result_id=rid, op="sum")["error"]

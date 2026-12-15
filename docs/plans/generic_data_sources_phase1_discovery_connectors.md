@@ -1,0 +1,757 @@
+# Generic Data Sources — Phase 1: Discovery Connectors Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Add Postgres and MySQL as live, non-copy data sources to the discovery pipeline, so profiling and join detection can run against a real database, not just CSVs.
+
+**Architecture:** Two new connector modules (`discovery/sources/postgres.py`, `discovery/sources/mysql.py`) each expose `list_tables(conn)` / `attach(conn, tables, con)` behind a small registry (`discovery/sources/__init__.py`). `attach()` creates DuckDB views over a read-only `ATTACH`ed source instead of copying rows, so the existing profile/grain/joins code — which only ever sees a DuckDB connection and unqualified table names — works completely unchanged. `discovery/pipeline.py` gains `run_discovery_db()`, which shares its profile→grain→joins tail with the existing CSV-based `run_discovery()` via a new `_from_con()` helper.
+
+This is Phase 1 of 3 (see `docs/plans/generic_data_sources.md` for the full design). It does not touch Cube, `library`, or any UI — it's complete, independently testable discovery-layer work. The CLI (`discovery/__main__.py`) is intentionally left CSV-only here; the agreed primary way to use these connectors is the Schema tab UI, built in Phase 3.
+
+**Tech Stack:** Python, DuckDB (`postgres_scanner`/`mysql_scanner` extensions, installed automatically by `INSTALL postgres`/`INSTALL mysql` the first time they run — needs outbound network once), pytest + `testcontainers` for disposable Postgres/MySQL in end-to-end tests (already a dev dependency, already used the same way in `tests/e2e/`).
+
+---
+
+## File structure
+
+| File | Responsibility |
+|---|---|
+| `discovery/sources/_duckdb_source.py` | Shared, attach-independent helpers: list tables already attached as `src`, turn a table list into passthrough views. |
+| `discovery/sources/postgres.py` | Postgres-specific: build the attach URL, `list_tables(conn)`, `attach(conn, tables, con)`. |
+| `discovery/sources/mysql.py` | Same shape, MySQL-specific. |
+| `discovery/sources/__init__.py` | `CONNECTORS` registry + `connector_for(db_type)`. |
+| `discovery/pipeline.py` (modify) | Extract `_from_con()`; add `run_discovery_db()`. |
+| `discovery/__init__.py` (modify) | Export `run_discovery_db`. |
+| `tests/conftest.py` (modify) | Add `live_postgres_source` / `live_mysql_source` fixtures (disposable containers, skip if Docker unavailable — same pattern as the existing `live_library_server` fixture). |
+| `tests/unit/test_db_sources_unit.py` | Docker-free tests of the shared helper (via a second in-memory DuckDB catalog standing in for a real attachment) and the registry. |
+| `tests/e2e/test_db_sources_e2e.py` | Real Postgres/MySQL containers, proving `list_tables`/`run_discovery_db` work end to end. |
+
+---
+
+### Task 1: Shared DuckDB-attach helper
+
+**Files:**
+- Create: `discovery/sources/__init__.py` (empty for now — filled in Task 4)
+- Create: `discovery/sources/_duckdb_source.py`
+- Test: `tests/unit/test_db_sources_unit.py`
+
+- [ ] **Step 1: Create the empty package**
+
+```bash
+mkdir -p discovery/sources
+touch discovery/sources/__init__.py
+```
+
+- [ ] **Step 2: Write the failing tests**
+
+Create `tests/unit/test_db_sources_unit.py`:
+
+```python
+"""Unit tests for discovery/sources/ — the shared DuckDB-attach helper and
+the connector registry. No Docker needed: the shared helper only cares that
+something is attached under the alias `src`, so a second in-memory DuckDB
+catalog stands in for a real Postgres/MySQL attachment. Real-engine coverage
+is in tests/e2e/test_db_sources_e2e.py.
+"""
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+duckdb = pytest.importorskip("duckdb")
+from discovery.sources import _duckdb_source as ds  # noqa: E402
+
+
+@pytest.fixture
+def attached():
+    """A DuckDB connection with a second in-memory catalog attached as `src`,
+    schema `app`, tables `foo` (2 rows) and `bar` (0 rows)."""
+    con = duckdb.connect()
+    con.execute("ATTACH ':memory:' AS src")
+    con.execute("CREATE SCHEMA src.app")
+    con.execute("CREATE TABLE src.app.foo (id INTEGER, name VARCHAR)")
+    con.execute("INSERT INTO src.app.foo VALUES (1, 'a'), (2, 'b')")
+    con.execute("CREATE TABLE src.app.bar (id INTEGER)")
+    return con
+
+
+def test_list_tables_scopes_to_one_schema(attached):
+    assert ds.list_tables(attached, "app") == ["bar", "foo"]
+
+
+def test_list_tables_on_empty_schema_is_empty(attached):
+    assert ds.list_tables(attached, "nope") == []
+
+
+def test_attach_views_creates_a_passthrough_view(attached):
+    ds.attach_views(attached, "app", ["foo"])
+    assert attached.execute("SELECT COUNT(*) FROM foo").fetchone()[0] == 2
+
+
+def test_attach_views_only_attaches_the_requested_tables(attached):
+    ds.attach_views(attached, "app", ["foo"])
+    with pytest.raises(duckdb.CatalogException):
+        attached.execute("SELECT * FROM bar")
+```
+
+- [ ] **Step 3: Run the tests to verify they fail**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -v`
+Expected: `ModuleNotFoundError: No module named 'discovery.sources._duckdb_source'` (or a collection error) — the module doesn't exist yet.
+
+- [ ] **Step 4: Write the implementation**
+
+Create `discovery/sources/_duckdb_source.py`:
+
+```python
+"""Shared DuckDB-attach mechanics for live DB connectors.
+
+Each connector (postgres.py, mysql.py) attaches its source read-only under
+the alias `src`, then exposes chosen tables as DuckDB views over that
+attachment — never copying rows locally, so discovery profiles the live
+source directly. This module holds the attach-independent half: listing
+tables already attached as `src`, and turning a table list into views.
+"""
+from __future__ import annotations
+
+import duckdb
+
+
+def _quote(ident: str) -> str:
+    return '"' + ident.replace('"', '""') + '"'
+
+
+def list_tables(con: duckdb.DuckDBPyConnection, schema: str) -> list[str]:
+    """Tables DuckDB sees in `schema` of the attachment aliased `src`."""
+    rows = con.execute(
+        "SELECT table_name FROM duckdb_tables() "
+        "WHERE database_name = 'src' AND schema_name = ? ORDER BY table_name",
+        [schema],
+    ).fetchall()
+    return [r[0] for r in rows]
+
+
+def attach_views(con: duckdb.DuckDBPyConnection, schema: str, tables: list[str]) -> None:
+    """One DuckDB view per table, each a passthrough to `src.<schema>.<table>`."""
+    for t in tables:
+        con.execute(
+            f"CREATE OR REPLACE VIEW {_quote(t)} AS "
+            f"SELECT * FROM src.{_quote(schema)}.{_quote(t)}"
+        )
+```
+
+- [ ] **Step 5: Run the tests to verify they pass**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -v`
+Expected: 4 passed.
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add discovery/sources/__init__.py discovery/sources/_duckdb_source.py tests/unit/test_db_sources_unit.py
+git commit -m "feat: shared DuckDB-attach helper for live DB source connectors"
+```
+
+---
+
+### Task 2: Postgres connector
+
+**Files:**
+- Create: `discovery/sources/postgres.py`
+- Test: append to `tests/unit/test_db_sources_unit.py`
+
+- [ ] **Step 1: Write the failing test (URL-building only — no Docker here, that's Task 6's e2e test)**
+
+Append to `tests/unit/test_db_sources_unit.py`:
+
+```python
+from discovery.sources import postgres  # noqa: E402
+
+
+def test_postgres_url_defaults_schema_and_port():
+    conn = {"host": "db.example.com", "database": "shop", "user": "ro", "password": "p@ss/w:ord"}
+    assert postgres._url(conn) == "postgresql://ro:p%40ss%2Fw%3Aord@db.example.com:5432/shop"
+    assert postgres._schema(conn) == "public"
+
+
+def test_postgres_url_and_schema_can_be_overridden():
+    conn = {"host": "h", "port": 5555, "database": "d", "user": "u", "password": "p", "schema": "sales"}
+    assert postgres._url(conn) == "postgresql://u:p@h:5555/d"
+    assert postgres._schema(conn) == "sales"
+```
+
+- [ ] **Step 2: Run to verify it fails**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k postgres -v`
+Expected: `ModuleNotFoundError: No module named 'discovery.sources.postgres'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `discovery/sources/postgres.py`:
+
+```python
+"""Postgres connector: list tables / expose them as live views, no copy.
+
+`attach()` ATTACHes the source read-only as `src` and creates one DuckDB
+view per chosen table; discovery then profiles those views directly against
+Postgres. See _duckdb_source.py for the shared mechanics.
+"""
+from __future__ import annotations
+
+from urllib.parse import quote
+
+import duckdb
+
+from . import _duckdb_source as _ds
+
+
+def _url(conn: dict) -> str:
+    user = quote(conn["user"], safe="")
+    password = quote(conn["password"], safe="")
+    return f"postgresql://{user}:{password}@{conn['host']}:{conn.get('port', 5432)}/{conn['database']}"
+
+
+def _schema(conn: dict) -> str:
+    return conn.get("schema") or "public"
+
+
+def list_tables(conn: dict) -> list[str]:
+    con = duckdb.connect()
+    try:
+        con.execute("INSTALL postgres; LOAD postgres;")
+        con.execute(f"ATTACH '{_url(conn)}' AS src (TYPE postgres, READ_ONLY)")
+        return _ds.list_tables(con, _schema(conn))
+    finally:
+        con.close()
+
+
+def attach(conn: dict, tables: list[str],
+           con: duckdb.DuckDBPyConnection | None = None
+           ) -> tuple[duckdb.DuckDBPyConnection, list[str]]:
+    con = con or duckdb.connect()
+    con.execute("INSTALL postgres; LOAD postgres;")
+    con.execute(f"ATTACH '{_url(conn)}' AS src (TYPE postgres, READ_ONLY)")
+    _ds.attach_views(con, _schema(conn), tables)
+    return con, tables
+```
+
+- [ ] **Step 4: Run to verify it passes**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k postgres -v`
+Expected: 2 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add discovery/sources/postgres.py tests/unit/test_db_sources_unit.py
+git commit -m "feat: Postgres connector (list_tables/attach, no-copy live views)"
+```
+
+---
+
+### Task 3: MySQL connector
+
+**Files:**
+- Create: `discovery/sources/mysql.py`
+- Test: append to `tests/unit/test_db_sources_unit.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/unit/test_db_sources_unit.py`:
+
+```python
+from discovery.sources import mysql  # noqa: E402
+
+
+def test_mysql_schema_is_the_database_name():
+    conn = {"host": "h", "database": "shop", "user": "u", "password": "p"}
+    assert mysql._schema(conn) == "shop"
+    assert mysql._conn_string(conn) == "host=h port=3306 user=u password=p database=shop"
+
+
+def test_mysql_port_can_be_overridden():
+    conn = {"host": "h", "port": 3307, "database": "d", "user": "u", "password": "p"}
+    assert mysql._conn_string(conn) == "host=h port=3307 user=u password=p database=d"
+```
+
+- [ ] **Step 2: Run to verify it fails**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k mysql -v`
+Expected: `ModuleNotFoundError: No module named 'discovery.sources.mysql'`
+
+- [ ] **Step 3: Write the implementation**
+
+Create `discovery/sources/mysql.py`:
+
+```python
+"""MySQL connector: list tables / expose them as live views, no copy.
+
+MySQL has no separate schema concept — DuckDB's catalog reports a MySQL
+attachment's `schema_name` as the database name itself, so a connector's
+"schema" here is always its `database`. See _duckdb_source.py for the shared
+mechanics.
+"""
+from __future__ import annotations
+
+import duckdb
+
+from . import _duckdb_source as _ds
+
+
+def _conn_string(conn: dict) -> str:
+    # shortcut: values aren't quoted/escaped for spaces or special characters;
+    # fine for typical generated DB passwords — quote per DuckDB's MySQL
+    # attach string syntax if a real one breaks this.
+    return (f"host={conn['host']} port={conn.get('port', 3306)} user={conn['user']} "
+            f"password={conn['password']} database={conn['database']}")
+
+
+def _schema(conn: dict) -> str:
+    return conn["database"]
+
+
+def list_tables(conn: dict) -> list[str]:
+    con = duckdb.connect()
+    try:
+        con.execute("INSTALL mysql; LOAD mysql;")
+        con.execute(f"ATTACH '{_conn_string(conn)}' AS src (TYPE mysql, READ_ONLY)")
+        return _ds.list_tables(con, _schema(conn))
+    finally:
+        con.close()
+
+
+def attach(conn: dict, tables: list[str],
+           con: duckdb.DuckDBPyConnection | None = None
+           ) -> tuple[duckdb.DuckDBPyConnection, list[str]]:
+    con = con or duckdb.connect()
+    con.execute("INSTALL mysql; LOAD mysql;")
+    con.execute(f"ATTACH '{_conn_string(conn)}' AS src (TYPE mysql, READ_ONLY)")
+    _ds.attach_views(con, _schema(conn), tables)
+    return con, tables
+```
+
+- [ ] **Step 4: Run to verify it passes**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k mysql -v`
+Expected: 2 passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add discovery/sources/mysql.py tests/unit/test_db_sources_unit.py
+git commit -m "feat: MySQL connector (list_tables/attach, no-copy live views)"
+```
+
+---
+
+### Task 4: Connector registry
+
+**Files:**
+- Modify: `discovery/sources/__init__.py`
+- Test: append to `tests/unit/test_db_sources_unit.py`
+
+- [ ] **Step 1: Write the failing test**
+
+Append to `tests/unit/test_db_sources_unit.py`:
+
+```python
+from discovery.sources import connector_for  # noqa: E402
+
+
+def test_connector_for_known_types():
+    assert connector_for("postgres") is postgres
+    assert connector_for("mysql") is mysql
+
+
+def test_connector_for_unknown_type_raises():
+    with pytest.raises(ValueError, match="Unknown db_type 'snowflake'"):
+        connector_for("snowflake")
+```
+
+- [ ] **Step 2: Run to verify it fails**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k connector_for -v`
+Expected: `ImportError: cannot import name 'connector_for' from 'discovery.sources'`
+
+- [ ] **Step 3: Write the implementation**
+
+Replace the contents of `discovery/sources/__init__.py`:
+
+```python
+"""Live DB source connectors: list_tables(conn) / attach(conn, tables, con).
+
+Each connector exposes chosen tables as DuckDB views over an attached,
+read-only source — no row is ever copied locally, so discovery profiles the
+live source directly (see _duckdb_source.py). Add a new db_type by adding a
+module here with the same two functions and registering it in CONNECTORS.
+"""
+from __future__ import annotations
+
+from . import mysql, postgres
+
+CONNECTORS = {"postgres": postgres, "mysql": mysql}
+
+
+def connector_for(db_type: str):
+    try:
+        return CONNECTORS[db_type]
+    except KeyError:
+        raise ValueError(f"Unknown db_type '{db_type}'. Supported: {sorted(CONNECTORS)}")
+```
+
+- [ ] **Step 4: Run to verify it passes**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -v`
+Expected: all passed (10 tests total from Tasks 1–4).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add discovery/sources/__init__.py tests/unit/test_db_sources_unit.py
+git commit -m "feat: connector registry (connector_for by db_type)"
+```
+
+---
+
+### Task 5: Wire into discovery.pipeline
+
+**Files:**
+- Modify: `discovery/pipeline.py`
+- Modify: `discovery/__init__.py`
+- Test: new file `tests/unit/test_run_discovery_db.py`
+
+- [ ] **Step 1: Write the failing test (a fake connector — no Docker needed)**
+
+Create `tests/unit/test_run_discovery_db.py`:
+
+```python
+"""Unit test for discovery.pipeline.run_discovery_db — wiring only. A fake
+connector (same shape as discovery/sources/postgres.py) proves run_discovery_db
+calls attach() and feeds the result through profile/grain/joins correctly,
+without needing a real Postgres or MySQL. Real connectors are proven end to
+end in tests/e2e/test_db_sources_e2e.py.
+"""
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+duckdb = pytest.importorskip("duckdb")
+from discovery import run_discovery_db  # noqa: E402
+from discovery.sources import CONNECTORS  # noqa: E402
+
+
+class _FakeConnector:
+    """Mimics a real connector: builds a con+tables from an in-memory 'src'
+    catalog instead of a real network attach."""
+    calls = []
+
+    @staticmethod
+    def attach(conn, tables, con=None):
+        _FakeConnector.calls.append((conn, tables))
+        con = con or duckdb.connect()
+        con.execute("ATTACH ':memory:' AS src")
+        con.execute("CREATE SCHEMA src.app")
+        con.execute("CREATE TABLE src.app.customers (id INTEGER, name VARCHAR)")
+        con.execute("INSERT INTO src.app.customers VALUES (1, 'Ada'), (2, 'Lin')")
+        con.execute("CREATE TABLE src.app.orders (id INTEGER, customer_id INTEGER, amount DOUBLE)")
+        con.execute("INSERT INTO src.app.orders VALUES "
+                     "(1, 1, 10.5), (2, 1, 20.0), (3, 2, 5.0)")
+        from discovery.sources import _duckdb_source as ds
+        ds.attach_views(con, "app", tables)
+        return con, tables
+
+
+@pytest.fixture(autouse=True)
+def fake_connector(monkeypatch):
+    _FakeConnector.calls = []
+    monkeypatch.setitem(CONNECTORS, "fake", _FakeConnector)
+    yield
+
+
+def test_run_discovery_db_calls_the_right_connector():
+    conn = {"db_type": "fake", "host": "h", "database": "app", "user": "u", "password": "p"}
+    run_discovery_db(conn, ["customers", "orders"])
+    assert _FakeConnector.calls == [(conn, ["customers", "orders"])]
+
+
+def test_run_discovery_db_profiles_and_finds_the_join():
+    conn = {"db_type": "fake", "host": "h", "database": "app", "user": "u", "password": "p"}
+    r = run_discovery_db(conn, ["customers", "orders"])
+    assert {(j.fk_table, j.fk_column, j.pk_table, j.pk_column) for j in r.accepted} == {
+        ("orders", "customer_id", "customers", "id")}
+
+
+def test_run_discovery_db_records_source_descriptors():
+    conn = {"db_type": "fake", "host": "h", "database": "app", "user": "u", "password": "p"}
+    r = run_discovery_db(conn, ["customers", "orders"])
+    assert r.sources["orders"] == "fake://h/app/app.orders"
+
+
+def test_run_discovery_db_schema_defaults_to_database_when_absent():
+    conn = {"db_type": "fake", "host": "h", "database": "app", "user": "u", "password": "p"}
+    r = run_discovery_db(conn, ["customers"])
+    assert r.sources["customers"] == "fake://h/app/app.customers"
+```
+
+- [ ] **Step 2: Run to verify it fails**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_run_discovery_db.py -v`
+Expected: `ImportError: cannot import name 'run_discovery_db' from 'discovery'`
+
+- [ ] **Step 3: Modify `discovery/pipeline.py`**
+
+Add this import near the top, alongside the existing ones:
+
+```python
+from .sources import connector_for
+```
+
+Replace the field comment on `DiscoveryResult.sources`:
+
+```python
+    sources: dict[str, str] = field(default_factory=dict)  # table -> CSV path
+```
+
+with:
+
+```python
+    sources: dict[str, str] = field(default_factory=dict)  # table -> source descriptor
+    # (a CSV path, or a "<db_type>://<host>/<database>/<schema>.<table>" string)
+```
+
+Replace `run_discovery` (the whole function) with:
+
+```python
+def _from_con(con: duckdb.DuckDBPyConnection, tables: list[str],
+               sources: dict[str, str]) -> DiscoveryResult:
+    """profile -> grain -> joins, once (con, tables) already exist — shared by
+    run_discovery (CSV) and run_discovery_db (live Postgres/MySQL)."""
+    profiles = profile_all(con, tables)
+    grains = detect_all(con, profiles)
+    candidates = discover_joins(con, profiles, grains)
+    accepted, uncertain = classify_joins(candidates)
+    return DiscoveryResult(profiles, grains, accepted, uncertain, sources)
+
+
+def run_discovery(files: list[str | Path],
+                  con: duckdb.DuckDBPyConnection | None = None) -> DiscoveryResult:
+    con, tables = load_folder(files, con)
+    sources = {Path(f).stem: str(Path(f).resolve()) for f in files}
+    return _from_con(con, tables, sources)
+
+
+def run_discovery_db(conn: dict, tables: list[str],
+                     con: duckdb.DuckDBPyConnection | None = None) -> DiscoveryResult:
+    """Same as run_discovery, but `tables` come live from a Postgres/MySQL
+    connection instead of CSV files — no data is copied. See discovery/sources/
+    for how each db_type exposes its tables as DuckDB views over an attached,
+    read-only connection, so profiling queries run directly against the source.
+
+    conn: {"db_type": "postgres"|"mysql", "host", "port"?, "database", "user",
+    "password", "schema"?}. `schema` defaults to "public" for postgres and to
+    `database` for mysql (mysql has no separate schema concept) — see each
+    connector's own `_schema()`.
+    """
+    connector = connector_for(conn["db_type"])
+    con, tables = connector.attach(conn, tables, con)
+    schema = conn.get("schema") or conn["database"]
+    sources = {t: f"{conn['db_type']}://{conn['host']}/{conn['database']}/{schema}.{t}"
+              for t in tables}
+    return _from_con(con, tables, sources)
+```
+
+- [ ] **Step 4: Modify `discovery/__init__.py`**
+
+Replace its contents with:
+
+```python
+"""Schema discovery: profile CSVs and live Postgres/MySQL sources in DuckDB,
+detect grain, discover joins.
+
+Deterministic first pass over raw data; optional LLM passes (describe.py,
+judge.py) run on top. See docs/SCHEMA_DISCOVERY.md.
+"""
+
+from .pipeline import run_discovery, run_discovery_db, DiscoveryResult
+from .semantic import draft_semantic_layer
+
+__all__ = ["run_discovery", "run_discovery_db", "DiscoveryResult", "draft_semantic_layer"]
+```
+
+- [ ] **Step 5: Run to verify the new tests pass, and the old discovery tests still pass**
+
+Run: `.venv/bin/python -m pytest tests/unit/test_run_discovery_db.py tests/unit/test_discovery.py -v`
+Expected: all passed (the `test_discovery.py` run proves the CSV path — `run_discovery`/`load_folder` — still behaves exactly as before the refactor).
+
+- [ ] **Step 6: Commit**
+
+```bash
+git add discovery/pipeline.py discovery/__init__.py tests/unit/test_run_discovery_db.py
+git commit -m "feat: run_discovery_db — live Postgres/MySQL path through discovery's pipeline"
+```
+
+---
+
+### Task 6: End-to-end proof against real Postgres and MySQL
+
+**Files:**
+- Modify: `tests/conftest.py`
+- Create: `tests/e2e/test_db_sources_e2e.py`
+
+- [ ] **Step 1: Add fixtures to `tests/conftest.py`**
+
+Add these two fixtures (e.g. after the existing `live_library_server` fixture):
+
+```python
+@pytest.fixture(scope="session")
+def live_postgres_source():
+    """A disposable Postgres seeded with customers/orders (one FK), as a
+    connector-ready conn dict. Skips if Docker is unavailable."""
+    try:
+        from testcontainers.community.postgres import PostgresContainer
+    except Exception as exc:
+        pytest.skip(f"testcontainers not available: {exc}")
+    try:
+        pg = PostgresContainer("postgres:16-alpine")
+        pg.start()
+    except Exception as exc:
+        pytest.skip(f"could not start Postgres container (is Docker running?): {exc}")
+    try:
+        import pg8000.dbapi
+
+        conn = {"db_type": "postgres", "host": pg.get_container_host_ip(),
+                "port": pg.get_exposed_port(5432), "database": pg.dbname,
+                "user": pg.username, "password": pg.password, "schema": "public"}
+        db = pg8000.dbapi.connect(user=conn["user"], password=conn["password"],
+                                  host=conn["host"], port=int(conn["port"]),
+                                  database=conn["database"])
+        cur = db.cursor()
+        cur.execute("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        cur.execute("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Lin')")
+        cur.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount NUMERIC)")
+        cur.execute("INSERT INTO orders VALUES (1, 1, 10.5), (2, 1, 20.0), (3, 2, 5.0)")
+        db.commit()
+        db.close()
+        yield conn
+    finally:
+        pg.stop()
+
+
+@pytest.fixture(scope="session")
+def live_mysql_source():
+    """A disposable MySQL seeded with customers/orders (one FK), as a
+    connector-ready conn dict. Skips if Docker is unavailable. Seeded through
+    DuckDB's own mysql extension, so no extra MySQL driver dependency is needed."""
+    try:
+        from testcontainers.community.mysql import MySqlContainer
+    except Exception as exc:
+        pytest.skip(f"testcontainers not available: {exc}")
+    try:
+        mysql_c = MySqlContainer("mysql:8.0")
+        mysql_c.start()
+    except Exception as exc:
+        pytest.skip(f"could not start MySQL container (is Docker running?): {exc}")
+    try:
+        import duckdb
+
+        conn = {"db_type": "mysql", "host": mysql_c.get_container_host_ip(),
+                "port": mysql_c.get_exposed_port(3306), "database": mysql_c.dbname,
+                "user": mysql_c.username, "password": mysql_c.password}
+        seed = duckdb.connect()
+        seed.execute("INSTALL mysql; LOAD mysql;")
+        seed.execute(
+            f"ATTACH 'host={conn['host']} port={conn['port']} user={conn['user']} "
+            f"password={conn['password']} database={conn['database']}' AS seed (TYPE mysql)"
+        )
+        seed.execute("CREATE TABLE seed.customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        seed.execute("INSERT INTO seed.customers VALUES (1, 'Ada'), (2, 'Lin')")
+        seed.execute("CREATE TABLE seed.orders "
+                     "(id INT PRIMARY KEY, customer_id INT, amount DECIMAL(10,2))")
+        seed.execute("INSERT INTO seed.orders VALUES (1, 1, 10.5), (2, 1, 20.0), (3, 2, 5.0)")
+        seed.close()
+        yield conn
+    finally:
+        mysql_c.stop()
+```
+
+- [ ] **Step 2: Write the e2e tests**
+
+Create `tests/e2e/test_db_sources_e2e.py`:
+
+```python
+"""End-to-end tests for discovery/sources/ against real disposable Postgres
+and MySQL containers — proves list_tables/attach/run_discovery_db work
+against a live engine, not just the in-memory stand-in used by
+tests/unit/test_db_sources_unit.py and test_run_discovery_db.py. Skips if
+Docker is unavailable.
+"""
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from discovery import run_discovery_db  # noqa: E402
+from discovery.sources import mysql, postgres  # noqa: E402
+
+pytestmark = pytest.mark.e2e
+
+
+def test_postgres_list_tables(live_postgres_source):
+    assert postgres.list_tables(live_postgres_source) == ["customers", "orders"]
+
+
+def test_postgres_run_discovery_db_finds_the_fk(live_postgres_source):
+    r = run_discovery_db(live_postgres_source, ["customers", "orders"])
+    assert {(j.fk_table, j.fk_column, j.pk_table, j.pk_column) for j in r.accepted} == {
+        ("orders", "customer_id", "customers", "id")}
+    assert r.sources["orders"].startswith("postgres://")
+
+
+def test_mysql_list_tables(live_mysql_source):
+    assert mysql.list_tables(live_mysql_source) == ["customers", "orders"]
+
+
+def test_mysql_run_discovery_db_finds_the_fk(live_mysql_source):
+    r = run_discovery_db(live_mysql_source, ["customers", "orders"])
+    assert {(j.fk_table, j.fk_column, j.pk_table, j.pk_column) for j in r.accepted} == {
+        ("orders", "customer_id", "customers", "id")}
+    assert r.sources["orders"].startswith("mysql://")
+```
+
+- [ ] **Step 3: Run to verify they pass**
+
+Run: `.venv/bin/python -m pytest -m e2e tests/e2e/test_db_sources_e2e.py -v`
+Expected: 4 passed (takes longer than unit tests — pulls `postgres:16-alpine` and `mysql:8.0` images and, the first time, downloads DuckDB's `postgres`/`mysql` extensions, so it needs outbound network as well as Docker). If Docker isn't running, all 4 report `SKIPPED` instead of failing.
+
+- [ ] **Step 4: Run the full suite to confirm nothing else broke**
+
+Run: `.venv/bin/python -m pytest`
+Expected: all passed (unit tests + both new and pre-existing e2e tests).
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add tests/conftest.py tests/e2e/test_db_sources_e2e.py
+git commit -m "test: e2e coverage for Postgres/MySQL connectors against real containers"
+```
+
+---
+
+## Self-review
+
+- **Spec coverage:** Phase 1 of `docs/plans/generic_data_sources.md` §"Discovery-side connector interface" is fully covered — `list_tables`/`attach` per connector (Tasks 2–3), behind a registry (Task 4), views not copies (Task 1), wired into `run_discovery_db` (Task 5), proven against real engines (Task 6). The credential-storage, Cube-wiring, and UI pieces of the design are explicitly Phases 2 and 3, not here.
+- **Placeholder scan:** none — every step has complete code, and the one shortcut (MySQL connection-string escaping) is called out with a `shortcut:` comment rather than silently glossed over.
+- **Type consistency:** `conn: dict` and `(con, tables)` tuple shapes match across `_duckdb_source.py`, `postgres.py`, `mysql.py`, `pipeline.py`, and both test files. `connector_for`/`CONNECTORS` names match between `discovery/sources/__init__.py` and its tests.

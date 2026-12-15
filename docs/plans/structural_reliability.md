@@ -1,6 +1,6 @@
 # Plan: structural reliability — stop patching, fix the cause
 
-Status: draft for review (2026-12-08). Nothing built yet.
+Status: done (2026-12-15). All five workstreams merged, PRs #59–#72 — see Outcome at the end.
 
 ## Why
 
@@ -161,3 +161,23 @@ also compare tokens per turn before / after.
 
 1. ~~Suite run frequency?~~ Decided: on every merge to main (< $1 each), and by hand.
 2. Prompt rewrite: one PR, or skill by skill with a suite run each?
+
+## Outcome (2026-12-15)
+
+| # | Workstream | PRs | What shipped |
+|---|---|---|---|
+| 1 | Regression suite | #59, #69 | 13 cases / 42 checks from traced failures; runs on every merge to main and on PRs that touch it (~$0.40); form turns and schema-changing cases supported |
+| 2 | Typed query specs | #60, #61, #65, #66 | Filter / FilterGroup / TimeDimension types; named months, quarters, years and ranges become ISO dates in code; "the N months before" placed by code |
+| 3 | Numbers only from code | #62, #63, #67 | create_chart takes stored results only, with `op` share / ratio / difference; code-computed summaries (moves in points for shares); no totals or `op` on cut-off results |
+| 4 | Missing metrics become measures | #64, #66 | `suggested_rate_condition` → avg(CASE WHEN … THEN 100 ELSE 0); build_query's `share_of` answers a share before offering the rate |
+| 5 | Core prompt + skills | #65, #68–#72 | Skills attached by the harness (explain-why, charts, config-edit); dashboard rules in tool descriptions; edit_cube_config stages the preview itself; prompt 2,466 → 743 words |
+
+Suite score on main: 84% (31/37) before workstream 2 → 98% (41/42) after #72.
+
+Decided along the way: the dashboards item became tool descriptions, not a skill (its
+guidance is about calling the tools, and a skill arrives only after a call); open
+question 2 was answered "skill by skill, a suite run each".
+
+Still open: turn on the CI threshold (0.9); occasional guessed-reason words ("due to",
+"holiday") in 1–2 answers a run.
+

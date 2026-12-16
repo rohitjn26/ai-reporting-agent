@@ -47,3 +47,25 @@ def test_attach_views_only_attaches_the_requested_tables(attached):
     ds.attach_views(attached, "app", ["foo"])
     with pytest.raises(duckdb.CatalogException):
         attached.execute("SELECT * FROM bar")
+
+
+from discovery.sources import postgres  # noqa: E402
+
+
+def test_postgres_url_defaults_schema_and_port():
+    conn = {"host": "db.example.com", "database": "shop", "user": "ro", "password": "p@ss/w:ord"}
+    assert postgres._url(conn) == "postgresql://ro:p%40ss%2Fw%3Aord@db.example.com:5432/shop"
+    assert postgres._schema(conn) == "public"
+
+
+def test_postgres_url_and_schema_can_be_overridden():
+    conn = {"host": "h", "port": 5555, "database": "d", "user": "u", "password": "p", "schema": "sales"}
+    assert postgres._url(conn) == "postgresql://u:p@h:5555/d"
+    assert postgres._schema(conn) == "sales"
+
+
+def test_postgres_url_quotes_host_and_database_against_quote_injection():
+    conn = {"host": "evil.com'); attach", "port": 5432, "database": "a'b", "user": "u", "password": "p"}
+    url = postgres._url(conn)
+    assert "'" not in url
+    assert url == "postgresql://u:p@evil.com%27%29%3B%20attach:5432/a%27b"

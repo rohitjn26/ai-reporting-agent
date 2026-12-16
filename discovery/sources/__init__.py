@@ -1,9 +1,13 @@
-"""Live DB source connectors: list_tables(conn) / attach(conn, tables, con).
+"""Live DB source connectors: list_tables(conn) / attach(conn, tables, con) /
+schema(conn).
 
 Each connector exposes chosen tables as DuckDB views over an attached,
 read-only source — no row is ever copied locally, so discovery profiles the
-live source directly (see _duckdb_source.py). Add a new db_type by adding a
-module here with the same two functions and registering it in CONNECTORS.
+live source directly (see _duckdb_source.py). `schema(conn)` is the schema
+each connector actually profiles against (its own default, e.g. "public" for
+postgres) — callers needing to describe a live dataset's source should ask
+the connector, not re-derive a guess. Add a new db_type by adding a module
+here with the same three functions and registering it in CONNECTORS.
 """
 from __future__ import annotations
 

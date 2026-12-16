@@ -10,13 +10,23 @@ This is Phase 1 of 3 (see `docs/plans/generic_data_sources.md` for the full desi
 
 **Tech Stack:** Python, DuckDB (`postgres_scanner`/`mysql_scanner` extensions, installed automatically by `INSTALL postgres`/`INSTALL mysql` the first time they run — needs outbound network once), pytest + `testcontainers` for disposable Postgres/MySQL in end-to-end tests (already a dev dependency, already used the same way in `tests/e2e/`).
 
+> **Status: all 6 tasks done.** Tasks 1–5 below describe `attach_views` — a DuckDB view
+> per chosen table. Task 6's real-engine e2e tests found that this crashes DuckDB's
+> mysql extension when profiling aggregates through the view, so it was replaced with
+> `use_schema` (switches the connection's default schema instead of creating views) —
+> see **"Amendment: use_schema replaces attach_views"** right before the Self-review
+> section for the full story. Tasks 1–5's code blocks below are kept as originally
+> written and reviewed — read `attach_views(con, schema, tables)` as `use_schema(con,
+> schema)` wherever it appears from here on; the actual code in the repo already reflects
+> the amendment.
+
 ---
 
 ## File structure
 
 | File | Responsibility |
 |---|---|
-| `discovery/sources/_duckdb_source.py` | Shared, attach-independent helpers: list tables already attached as `src`, turn a table list into passthrough views. |
+| `discovery/sources/_duckdb_source.py` | Shared, attach-independent helpers: list tables already attached as `src`, switch the connection into one of its schemas so tables resolve by bare name (`use_schema` — see the amendment near the end of this doc; originally a per-table view, replaced after Task 6 found it crashes DuckDB's mysql extension). |
 | `discovery/sources/postgres.py` | Postgres-specific: build the attach URL, `list_tables(conn)`, `attach(conn, tables, con)`. |
 | `discovery/sources/mysql.py` | Same shape, MySQL-specific. |
 | `discovery/sources/__init__.py` | `CONNECTORS` registry + `connector_for(db_type)`. |
@@ -844,9 +854,67 @@ git commit -m "test: e2e coverage for Postgres/MySQL connectors against real con
 
 ---
 
+## Amendment: use_schema replaces attach_views (found during Task 6)
+
+Running Task 6's e2e tests against a real MySQL 8 container surfaced a genuine DuckDB
+limitation: `discovery/sources/_duckdb_source.py`'s `attach_views()` (Task 1) creates one
+DuckDB view per chosen table (`CREATE VIEW t AS SELECT * FROM src.<schema>.<table>`), and
+DuckDB 1.5.5's mysql extension crashes with an internal binder error
+(`Failed to bind column reference "count_star()"`) whenever an aggregate — `COUNT(*)`,
+`COUNT(1)`, even `COUNT(<column>)` — runs through that view (exactly what
+`discovery/profile.py:profile_table()` does for every table it profiles). Confirmed by hand
+against a real container: querying the mysql-attached table *directly*, with no view, works
+fine; `USE src.<schema>` then querying by bare name, also with no view, works fine; only the
+extra view layer breaks. Aliasing the view, wrapping it in a subquery, using an explicit
+column list, and disabling several query optimizers were all tried and none fixed it — this
+is an upstream DuckDB/mysql-extension interaction, not something fixable by changing the
+query shape.
+
+**The fix:** `attach_views(con, schema, tables)` was replaced with `use_schema(con, schema)`
+— `con.execute(f"USE src.{schema}")` — switching the connection's default catalog/schema so
+tables resolve by bare name directly against the live source, no view at all. Both
+connectors' `attach()` (Tasks 2 and 3) now call `use_schema` instead of `attach_views`; it
+was applied to Postgres too, even though Postgres's view-based approach never hit this bug,
+because having one connector SQL-scoped and the other not would be a worse guarantee than
+having neither — a caller can't rely on per-table enforcement for "some" db_types anyway.
+
+**The real trade-off, not a side effect to gloss over:** `attach_views` restricted SQL-level
+access to exactly the chosen `tables` (querying anything else raised `CatalogException`, per
+a Task 1 test that existed for this reason). `use_schema` has no such restriction — *every*
+table in the attached schema becomes bare-name-queryable, not just the requested subset.
+This is safe today because nothing downstream exploits it: `_from_con()` and everything it
+calls (`profile_all`, `detect_all`, `discover_joins`) only ever iterate the exact `tables`
+list a caller passed in, never DuckDB's own catalog listing. It is *not* a new confidentiality
+hole — per `docs/plans/generic_data_sources.md`'s own "Dataset access — decision", this
+feature was never going to SQL-scope access by credential anyway (the attached DB credential
+already has real grants over the whole schema; the per-table view was a fail-loud safety net
+against *our own* bugs, not a security boundary against an untrusted caller). But it does mean
+**any future code that enumerates `list_tables()`'s full result and queries it must not assume
+`attach()` already restricted access to a chosen subset** — `discovery/pipeline.py`'s
+`run_discovery_db()` docstring says this explicitly now; keep saying it explicitly in whatever
+calls `attach()` next (the Phase 3 UI's publish step, most likely).
+
+A narrower fix — `USE`-ing a dedicated schema containing only the chosen tables — isn't
+available: DuckDB's postgres/mysql `ATTACH` exposes the whole remote schema as-is, there's no
+table-filtered attach, and any view-based subsetting hits the exact crash this fix avoids.
+Materializing a real subset would mean copying, which the whole point of this phase forbids.
+Full-schema `use_schema` is the only option that is both no-copy and crash-free.
+
+Everywhere above (Tasks 1, 2, 3, and 5) that reads `attach_views(con, schema, tables)` or
+`_ds.attach_views(con, schema(conn), tables)`, the actual code now reads `use_schema(con,
+schema)` / `_ds.use_schema(con, schema(conn))` — same call sites, same callers, one function
+renamed and its signature narrowed (it no longer takes `tables`). The two Task 1 tests that
+asserted the old restriction (`test_attach_views_creates_a_passthrough_view`,
+`test_attach_views_only_attaches_the_requested_tables`) were replaced with
+`test_use_schema_makes_its_tables_queryable_by_bare_name` and
+`test_use_schema_exposes_every_table_in_the_schema` — the second one asserts the *opposite*
+of the old guarantee, on purpose, to document the change.
+
+---
+
 ## Self-review
 
-- **Spec coverage:** Phase 1 of `docs/plans/generic_data_sources.md` §"Discovery-side connector interface" is fully covered — `list_tables`/`attach` per connector (Tasks 2–3), behind a registry (Task 4), views not copies (Task 1), wired into `run_discovery_db` (Task 5), proven against real engines (Task 6). The credential-storage, Cube-wiring, and UI pieces of the design are explicitly Phases 2 and 3, not here.
+- **Spec coverage:** Phase 1 of `docs/plans/generic_data_sources.md` §"Discovery-side connector interface" is fully covered — `list_tables`/`attach` per connector (Tasks 2–3), behind a registry (Task 4), tables exposed live with no copy (Task 1, revised per the amendment above), wired into `run_discovery_db` (Task 5), proven against real engines (Task 6) — which is exactly what caught the amendment. The credential-storage, Cube-wiring, and UI pieces of the design are explicitly Phases 2 and 3, not here.
 - **Placeholder scan:** none — every step has complete code. An earlier draft of this plan had
   left connection-string quoting against SQL-literal injection as a documented shortcut for
   Postgres and MySQL; a code-quality review during Task 2's execution treated that as a real

@@ -1,0 +1,49 @@
+"""Unit tests for discovery/sources/ — the shared DuckDB-attach helper and
+the connector registry. No Docker needed: the shared helper only cares that
+something is attached under the alias `src`, so a second in-memory DuckDB
+catalog stands in for a real Postgres/MySQL attachment. Real-engine coverage
+is in tests/e2e/test_db_sources_e2e.py.
+"""
+import sys
+from pathlib import Path
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+duckdb = pytest.importorskip("duckdb")
+from discovery.sources import _duckdb_source as ds  # noqa: E402
+
+
+@pytest.fixture
+def attached():
+    """A DuckDB connection with a second in-memory catalog attached as `src`,
+    schema `app`, tables `foo` (2 rows) and `bar` (0 rows)."""
+    con = duckdb.connect()
+    con.execute("ATTACH ':memory:' AS src")
+    con.execute("CREATE SCHEMA src.app")
+    con.execute("CREATE TABLE src.app.foo (id INTEGER, name VARCHAR)")
+    con.execute("INSERT INTO src.app.foo VALUES (1, 'a'), (2, 'b')")
+    con.execute("CREATE TABLE src.app.bar (id INTEGER)")
+    return con
+
+
+def test_list_tables_scopes_to_one_schema(attached):
+    assert ds.list_tables(attached, "app") == ["bar", "foo"]
+
+
+def test_list_tables_on_empty_schema_is_empty(attached):
+    assert ds.list_tables(attached, "nope") == []
+
+
+def test_attach_views_creates_a_passthrough_view(attached):
+    ds.attach_views(attached, "app", ["foo"])
+    assert attached.execute("SELECT COUNT(*) FROM foo").fetchone()[0] == 2
+
+
+def test_attach_views_only_attaches_the_requested_tables(attached):
+    ds.attach_views(attached, "app", ["foo"])
+    with pytest.raises(duckdb.CatalogException):
+        attached.execute("SELECT * FROM bar")

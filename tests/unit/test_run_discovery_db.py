@@ -35,7 +35,7 @@ class _FakeConnector:
         con.execute("INSERT INTO src.app.orders VALUES "
                      "(1, 1, 10.5), (2, 1, 20.0), (3, 2, 5.0)")
         from discovery.sources import _duckdb_source as ds
-        ds.attach_views(con, "app", tables)
+        ds.use_schema(con, "app")
         return con, tables
 
     @staticmethod

@@ -1,8 +1,10 @@
-"""Postgres connector: list tables / expose them as live views, no copy.
+"""Postgres connector: list tables / make them queryable by bare name, no copy.
 
-`attach()` ATTACHes the source read-only as `src` and creates one DuckDB
-view per chosen table; discovery then profiles those views directly against
-Postgres. See _duckdb_source.py for the shared mechanics.
+`attach()` ATTACHes the source read-only as `src` and switches the
+connection into `src.<schema>` (see _duckdb_source.py's `use_schema` for
+why — not a DuckDB view per table, which crashes for at least one real-world
+case); discovery then profiles those tables directly against Postgres. See
+_duckdb_source.py for the shared mechanics.
 """
 from __future__ import annotations
 
@@ -42,5 +44,5 @@ def attach(conn: dict, tables: list[str],
     con = con or duckdb.connect()
     con.execute("INSTALL postgres; LOAD postgres;")
     con.execute(f"ATTACH '{_url(conn)}' AS src (TYPE postgres, READ_ONLY)")
-    _ds.attach_views(con, schema(conn), tables)
+    _ds.use_schema(con, schema(conn))
     return con, tables

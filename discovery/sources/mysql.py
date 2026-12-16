@@ -1,9 +1,12 @@
-"""MySQL connector: list tables / expose them as live views, no copy.
+"""MySQL connector: list tables / make them queryable by bare name, no copy.
 
 MySQL has no separate schema concept — DuckDB's catalog reports a MySQL
 attachment's `schema_name` as the database name itself, so a connector's
-"schema" here is always its `database`. See _duckdb_source.py for the shared
-mechanics.
+"schema" here is always its `database`. `attach()` switches the connection
+into that schema (`_duckdb_source.use_schema`) rather than creating a DuckDB
+view per table — a view wrapping an aggregate query over a MySQL-attached
+table crashes with an internal binder error (confirmed against a real
+MySQL 8 instance). See _duckdb_source.py for the shared mechanics.
 """
 from __future__ import annotations
 
@@ -51,5 +54,5 @@ def attach(conn: dict, tables: list[str],
     con = con or duckdb.connect()
     con.execute("INSTALL mysql; LOAD mysql;")
     con.execute(f"ATTACH '{_conn_string(conn)}' AS src (TYPE mysql, READ_ONLY)")
-    _ds.attach_views(con, schema(conn), tables)
+    _ds.use_schema(con, schema(conn))
     return con, tables

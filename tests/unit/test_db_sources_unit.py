@@ -38,15 +38,20 @@ def test_list_tables_on_empty_schema_is_empty(attached):
     assert ds.list_tables(attached, "nope") == []
 
 
-def test_attach_views_creates_a_passthrough_view(attached):
-    ds.attach_views(attached, "app", ["foo"])
+def test_use_schema_makes_its_tables_queryable_by_bare_name(attached):
+    ds.use_schema(attached, "app")
     assert attached.execute("SELECT COUNT(*) FROM foo").fetchone()[0] == 2
 
 
-def test_attach_views_only_attaches_the_requested_tables(attached):
-    ds.attach_views(attached, "app", ["foo"])
-    with pytest.raises(duckdb.CatalogException):
-        attached.execute("SELECT * FROM bar")
+def test_use_schema_exposes_every_table_in_the_schema(attached):
+    """Unlike the earlier per-table-view design, `USE` doesn't restrict
+    visibility to a chosen subset — every table in the schema becomes
+    queryable. Scoping which tables discovery actually touches is the
+    caller's job (it only ever queries its own chosen `tables` list), not
+    something enforced at the SQL level here — see use_schema's docstring
+    for why a per-table view isn't used instead."""
+    ds.use_schema(attached, "app")
+    assert attached.execute("SELECT COUNT(*) FROM bar").fetchone()[0] == 0
 
 
 from discovery.sources import postgres  # noqa: E402

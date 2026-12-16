@@ -106,9 +106,18 @@ def run_discovery(files: list[str | Path],
 def run_discovery_db(conn: dict, tables: list[str],
                      con: duckdb.DuckDBPyConnection | None = None) -> DiscoveryResult:
     """Same as run_discovery, but `tables` come live from a Postgres/MySQL
-    connection instead of CSV files — no data is copied. See discovery/sources/
-    for how each db_type exposes its tables as DuckDB views over an attached,
-    read-only connection, so profiling queries run directly against the source.
+    connection instead of CSV files — no data is copied. Each db_type's
+    `attach()` switches the connection into the source's schema (see
+    discovery/sources/_duckdb_source.py's `use_schema`) so `tables` resolve
+    by bare name directly against the source, with profiling running right
+    against it. This does NOT SQL-scope access to just `tables` — every
+    table in the source's schema becomes reachable on `con` after this call,
+    not only the ones requested (a DuckDB view per table would have kept
+    that scoping, but crashes on at least one real engine when profiling
+    aggregates through it). Nothing downstream exploits that wider reach
+    today: `_from_con` and everything it calls only ever touch the exact
+    `tables` list. Any future caller that enumerates or queries beyond
+    `tables` on this `con` must not assume `attach()` already restricted it.
 
     conn: {"db_type": "postgres"|"mysql", "host", "port"?, "database", "user",
     "password", "schema"?}. `schema` defaults to "public" for postgres and to

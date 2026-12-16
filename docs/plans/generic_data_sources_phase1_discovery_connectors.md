@@ -302,6 +302,12 @@ def test_mysql_conn_string_escapes_quotes_against_injection():
     conn = {"host": "h", "database": "a'; attach stuff; --", "user": "u", "password": "p"}
     assert "''" in mysql._conn_string(conn)
     assert mysql._conn_string(conn) == "host=h port=3306 user=u password=p database=a''; attach stuff; --"
+
+
+def test_mysql_port_must_be_numeric():
+    conn = {"host": "h", "port": "3306' ) ; SELECT 'pwned", "database": "d", "user": "u", "password": "p"}
+    with pytest.raises(ValueError):
+        mysql._conn_string(conn)
 ```
 
 > **Note (learned from Task 2's code review, applied here from the start):** `_conn_string()`'s
@@ -312,6 +318,14 @@ def test_mysql_conn_string_escapes_quotes_against_injection():
 > hand against a real disposable MySQL container: a doubled quote survives SQL parsing intact,
 > and DuckDB's own mysql DSN parser then rejects a tampered value as an invalid connection
 > string (`InvalidInputException`), not a SQL syntax break-out.
+>
+> **Second note (this one caught by code review *during* this task, not anticipated going in):**
+> `_sql_escape` only covers the string fields (host/user/password/database) — `port` was still
+> being interpolated raw. A crafted `port` value (e.g. `"3306' ) ; SELECT 'pwned"`) is a real,
+> reproduced stacked-statement SQL injection via `con.execute()`, the one field this task
+> initially left uncovered. The fix is the same one Postgres already uses for its own port:
+> `int()` coercion (below), which fails closed on anything non-numeric instead of relying on
+> escaping. `test_mysql_port_must_be_numeric` above proves it.
 
 - [ ] **Step 2: Run to verify it fails**
 
@@ -350,7 +364,8 @@ def _conn_string(conn: dict) -> str:
     # here); fine for typical generated DB passwords — a value with a space would
     # misparse as an extra key, a functional bug, not a security issue, since
     # _sql_escape already closes the actual injection risk.
-    return (f"host={_sql_escape(conn['host'])} port={conn.get('port', 3306)} "
+    port = int(conn.get("port", 3306))
+    return (f"host={_sql_escape(conn['host'])} port={port} "
             f"user={_sql_escape(conn['user'])} password={_sql_escape(conn['password'])} "
             f"database={_sql_escape(conn['database'])}")
 
@@ -382,7 +397,7 @@ def attach(conn: dict, tables: list[str],
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k mysql -v`
-Expected: 3 passed.
+Expected: 4 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -451,9 +466,9 @@ def connector_for(db_type: str):
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -v`
-Expected: all passed (12 tests total from Tasks 1–4: 4 + 3 + 3 + 2 — Tasks 2 and 3 each
-gained one injection-regression test beyond their original count, added during code review;
-see the notes under each).
+Expected: all passed (13 tests total from Tasks 1–4: 4 + 3 + 4 + 2 — Task 2 gained one
+injection-regression test and Task 3 gained two (quote-escaping and port-numeric-coercion),
+each beyond their original count, added during code review; see the notes under each).
 
 - [ ] **Step 5: Commit**
 
@@ -805,8 +820,10 @@ git commit -m "test: e2e coverage for Postgres/MySQL connectors against real con
   Postgres and MySQL; a code-quality review during Task 2's execution treated that as a real
   issue rather than an acceptable shortcut (this repo's design lets end users type host/database
   values into a form in a later phase, so `conn` can't be assumed trusted), so both connectors
-  now escape every field that lands in their ATTACH string, not just user/password. The one
-  shortcut that remains (MySQL values with embedded spaces misparsing in the key=value DSN
-  mini-language) is a functional limitation, not a security one, and is still called out with a
-  `shortcut:` comment.
+  now escape every field that lands in their ATTACH string, not just user/password. Task 3's own
+  first pass still missed `port` (covered by neither `_sql_escape` nor coercion); a second
+  review round caught and fixed it the same way Postgres already guards its port, via `int()`.
+  The one shortcut that remains (MySQL values with embedded spaces misparsing in the key=value
+  DSN mini-language) is a functional limitation, not a security one, and is still called out
+  with a `shortcut:` comment.
 - **Type consistency:** `conn: dict` and `(con, tables)` tuple shapes match across `_duckdb_source.py`, `postgres.py`, `mysql.py`, `pipeline.py`, and both test files. `connector_for`/`CONNECTORS` names match between `discovery/sources/__init__.py` and its tests.

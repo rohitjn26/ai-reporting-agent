@@ -69,3 +69,29 @@ def test_postgres_url_quotes_host_and_database_against_quote_injection():
     url = postgres._url(conn)
     assert "'" not in url
     assert url == "postgresql://u:p@evil.com%27%29%3B%20attach:5432/a%27b"
+
+
+from discovery.sources import mysql  # noqa: E402
+
+
+def test_mysql_schema_is_the_database_name():
+    conn = {"host": "h", "database": "shop", "user": "u", "password": "p"}
+    assert mysql._schema(conn) == "shop"
+    assert mysql._conn_string(conn) == "host=h port=3306 user=u password=p database=shop"
+
+
+def test_mysql_port_can_be_overridden():
+    conn = {"host": "h", "port": 3307, "database": "d", "user": "u", "password": "p"}
+    assert mysql._conn_string(conn) == "host=h port=3307 user=u password=p database=d"
+
+
+def test_mysql_conn_string_escapes_quotes_against_injection():
+    conn = {"host": "h", "database": "a'; attach stuff; --", "user": "u", "password": "p"}
+    assert "''" in mysql._conn_string(conn)
+    assert mysql._conn_string(conn) == "host=h port=3306 user=u password=p database=a''; attach stuff; --"
+
+
+def test_mysql_port_must_be_numeric():
+    conn = {"host": "h", "port": "3306' ) ; SELECT 'pwned", "database": "d", "user": "u", "password": "p"}
+    with pytest.raises(ValueError):
+        mysql._conn_string(conn)

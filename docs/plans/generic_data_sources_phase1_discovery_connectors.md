@@ -182,7 +182,24 @@ def test_postgres_url_and_schema_can_be_overridden():
     conn = {"host": "h", "port": 5555, "database": "d", "user": "u", "password": "p", "schema": "sales"}
     assert postgres._url(conn) == "postgresql://u:p@h:5555/d"
     assert postgres._schema(conn) == "sales"
+
+
+def test_postgres_url_quotes_host_and_database_against_quote_injection():
+    conn = {"host": "evil.com'); attach", "port": 5432, "database": "a'b", "user": "u", "password": "p"}
+    url = postgres._url(conn)
+    assert "'" not in url
+    assert url == "postgresql://u:p@evil.com%27%29%3B%20attach:5432/a%27b"
 ```
+
+> **Note (added after code review, before this task was built — already reflected in the code below):**
+> `_url()` must quote every field that lands in the DSN, not just `user`/`password`. `_url(conn)`'s
+> result is itself interpolated unquoted into `f"ATTACH '{_url(conn)}' ..."` — a `host` or
+> `database` value containing a `'` would otherwise break out of that SQL string literal and run
+> arbitrary SQL in the DuckDB session. Since this repo's own design lets end users type
+> host/database values into a browser form in a later phase, `conn` can't be assumed trusted.
+> `host` and `database` get the same `quote(..., safe="")` treatment as `user`/`password`, and
+> `port` is coerced with `int()` (which both normalizes it and fails loudly on anything
+> non-numeric, instead of silently splicing it in).
 
 - [ ] **Step 2: Run to verify it fails**
 
@@ -212,7 +229,10 @@ from . import _duckdb_source as _ds
 def _url(conn: dict) -> str:
     user = quote(conn["user"], safe="")
     password = quote(conn["password"], safe="")
-    return f"postgresql://{user}:{password}@{conn['host']}:{conn.get('port', 5432)}/{conn['database']}"
+    host = quote(conn["host"], safe="")
+    database = quote(conn["database"], safe="")
+    port = int(conn.get("port", 5432))
+    return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
 def _schema(conn: dict) -> str:
@@ -242,7 +262,7 @@ def attach(conn: dict, tables: list[str],
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k postgres -v`
-Expected: 2 passed.
+Expected: 3 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -276,7 +296,22 @@ def test_mysql_schema_is_the_database_name():
 def test_mysql_port_can_be_overridden():
     conn = {"host": "h", "port": 3307, "database": "d", "user": "u", "password": "p"}
     assert mysql._conn_string(conn) == "host=h port=3307 user=u password=p database=d"
+
+
+def test_mysql_conn_string_escapes_quotes_against_injection():
+    conn = {"host": "h", "database": "a'; attach stuff; --", "user": "u", "password": "p"}
+    assert "''" in mysql._conn_string(conn)
+    assert mysql._conn_string(conn) == "host=h port=3306 user=u password=p database=a''; attach stuff; --"
 ```
+
+> **Note (learned from Task 2's code review, applied here from the start):** `_conn_string()`'s
+> result is interpolated unquoted into `f"ATTACH '{_conn_string(conn)}' ..."` — exactly the same
+> shape of risk as Postgres's `_url()` had before its fix. A `'` in any field would otherwise
+> break out of that SQL string literal. The fix here isn't `urllib.parse.quote` (this isn't a
+> URL) — it's doubling any embedded `'` per standard SQL string-literal escaping, confirmed by
+> hand against a real disposable MySQL container: a doubled quote survives SQL parsing intact,
+> and DuckDB's own mysql DSN parser then rejects a tampered value as an invalid connection
+> string (`InvalidInputException`), not a SQL syntax break-out.
 
 - [ ] **Step 2: Run to verify it fails**
 
@@ -302,12 +337,22 @@ import duckdb
 from . import _duckdb_source as _ds
 
 
+def _sql_escape(v) -> str:
+    """Double any embedded single quote — this string is interpolated into an
+    outer `ATTACH '...'` SQL string literal, so it must survive that layer's
+    own escaping rules, not just the key=value mini-language's."""
+    return str(v).replace("'", "''")
+
+
 def _conn_string(conn: dict) -> str:
-    # shortcut: values aren't quoted/escaped for spaces or special characters;
-    # fine for typical generated DB passwords — quote per DuckDB's MySQL
-    # attach string syntax if a real one breaks this.
-    return (f"host={conn['host']} port={conn.get('port', 3306)} user={conn['user']} "
-            f"password={conn['password']} database={conn['database']}")
+    # shortcut: values aren't quoted for spaces (DuckDB's mysql DSN mini-language
+    # is whitespace-separated key=value, with no value-level quoting applied
+    # here); fine for typical generated DB passwords — a value with a space would
+    # misparse as an extra key, a functional bug, not a security issue, since
+    # _sql_escape already closes the actual injection risk.
+    return (f"host={_sql_escape(conn['host'])} port={conn.get('port', 3306)} "
+            f"user={_sql_escape(conn['user'])} password={_sql_escape(conn['password'])} "
+            f"database={_sql_escape(conn['database'])}")
 
 
 def _schema(conn: dict) -> str:
@@ -337,7 +382,7 @@ def attach(conn: dict, tables: list[str],
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -k mysql -v`
-Expected: 2 passed.
+Expected: 3 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -406,7 +451,9 @@ def connector_for(db_type: str):
 - [ ] **Step 4: Run to verify it passes**
 
 Run: `.venv/bin/python -m pytest tests/unit/test_db_sources_unit.py -v`
-Expected: all passed (10 tests total from Tasks 1–4).
+Expected: all passed (12 tests total from Tasks 1–4: 4 + 3 + 3 + 2 — Tasks 2 and 3 each
+gained one injection-regression test beyond their original count, added during code review;
+see the notes under each).
 
 - [ ] **Step 5: Commit**
 
@@ -753,5 +800,13 @@ git commit -m "test: e2e coverage for Postgres/MySQL connectors against real con
 ## Self-review
 
 - **Spec coverage:** Phase 1 of `docs/plans/generic_data_sources.md` §"Discovery-side connector interface" is fully covered — `list_tables`/`attach` per connector (Tasks 2–3), behind a registry (Task 4), views not copies (Task 1), wired into `run_discovery_db` (Task 5), proven against real engines (Task 6). The credential-storage, Cube-wiring, and UI pieces of the design are explicitly Phases 2 and 3, not here.
-- **Placeholder scan:** none — every step has complete code, and the one shortcut (MySQL connection-string escaping) is called out with a `shortcut:` comment rather than silently glossed over.
+- **Placeholder scan:** none — every step has complete code. An earlier draft of this plan had
+  left connection-string quoting against SQL-literal injection as a documented shortcut for
+  Postgres and MySQL; a code-quality review during Task 2's execution treated that as a real
+  issue rather than an acceptable shortcut (this repo's design lets end users type host/database
+  values into a form in a later phase, so `conn` can't be assumed trusted), so both connectors
+  now escape every field that lands in their ATTACH string, not just user/password. The one
+  shortcut that remains (MySQL values with embedded spaces misparsing in the key=value DSN
+  mini-language) is a functional limitation, not a security one, and is still called out with a
+  `shortcut:` comment.
 - **Type consistency:** `conn: dict` and `(con, tables)` tuple shapes match across `_duckdb_source.py`, `postgres.py`, `mysql.py`, `pipeline.py`, and both test files. `connector_for`/`CONNECTORS` names match between `discovery/sources/__init__.py` and its tests.

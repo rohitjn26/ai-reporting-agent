@@ -175,13 +175,13 @@ from discovery.sources import postgres  # noqa: E402
 def test_postgres_url_defaults_schema_and_port():
     conn = {"host": "db.example.com", "database": "shop", "user": "ro", "password": "p@ss/w:ord"}
     assert postgres._url(conn) == "postgresql://ro:p%40ss%2Fw%3Aord@db.example.com:5432/shop"
-    assert postgres._schema(conn) == "public"
+    assert postgres.schema(conn) == "public"
 
 
 def test_postgres_url_and_schema_can_be_overridden():
     conn = {"host": "h", "port": 5555, "database": "d", "user": "u", "password": "p", "schema": "sales"}
     assert postgres._url(conn) == "postgresql://u:p@h:5555/d"
-    assert postgres._schema(conn) == "sales"
+    assert postgres.schema(conn) == "sales"
 
 
 def test_postgres_url_quotes_host_and_database_against_quote_injection():
@@ -235,7 +235,7 @@ def _url(conn: dict) -> str:
     return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
-def _schema(conn: dict) -> str:
+def schema(conn: dict) -> str:
     return conn.get("schema") or "public"
 
 
@@ -244,7 +244,7 @@ def list_tables(conn: dict) -> list[str]:
     try:
         con.execute("INSTALL postgres; LOAD postgres;")
         con.execute(f"ATTACH '{_url(conn)}' AS src (TYPE postgres, READ_ONLY)")
-        return _ds.list_tables(con, _schema(conn))
+        return _ds.list_tables(con, schema(conn))
     finally:
         con.close()
 
@@ -255,7 +255,7 @@ def attach(conn: dict, tables: list[str],
     con = con or duckdb.connect()
     con.execute("INSTALL postgres; LOAD postgres;")
     con.execute(f"ATTACH '{_url(conn)}' AS src (TYPE postgres, READ_ONLY)")
-    _ds.attach_views(con, _schema(conn), tables)
+    _ds.attach_views(con, schema(conn), tables)
     return con, tables
 ```
 
@@ -289,7 +289,7 @@ from discovery.sources import mysql  # noqa: E402
 
 def test_mysql_schema_is_the_database_name():
     conn = {"host": "h", "database": "shop", "user": "u", "password": "p"}
-    assert mysql._schema(conn) == "shop"
+    assert mysql.schema(conn) == "shop"
     assert mysql._conn_string(conn) == "host=h port=3306 user=u password=p database=shop"
 
 
@@ -370,7 +370,7 @@ def _conn_string(conn: dict) -> str:
             f"database={_sql_escape(conn['database'])}")
 
 
-def _schema(conn: dict) -> str:
+def schema(conn: dict) -> str:
     return conn["database"]
 
 
@@ -379,7 +379,7 @@ def list_tables(conn: dict) -> list[str]:
     try:
         con.execute("INSTALL mysql; LOAD mysql;")
         con.execute(f"ATTACH '{_conn_string(conn)}' AS src (TYPE mysql, READ_ONLY)")
-        return _ds.list_tables(con, _schema(conn))
+        return _ds.list_tables(con, schema(conn))
     finally:
         con.close()
 
@@ -390,7 +390,7 @@ def attach(conn: dict, tables: list[str],
     con = con or duckdb.connect()
     con.execute("INSTALL mysql; LOAD mysql;")
     con.execute(f"ATTACH '{_conn_string(conn)}' AS src (TYPE mysql, READ_ONLY)")
-    _ds.attach_views(con, _schema(conn), tables)
+    _ds.attach_views(con, schema(conn), tables)
     return con, tables
 ```
 
@@ -513,8 +513,15 @@ from discovery.sources import CONNECTORS  # noqa: E402
 
 class _FakeConnector:
     """Mimics a real connector: builds a con+tables from an in-memory 'src'
-    catalog instead of a real network attach."""
+    catalog instead of a real network attach. `schema()` deliberately returns
+    a value different from the fixture's database name, so a test asserting
+    on it can tell "used the connector's schema()" apart from "guessed from
+    the database name" — see the note below Step 1."""
     calls = []
+
+    @staticmethod
+    def schema(conn):
+        return conn.get("schema") or "fake_default_schema"
 
     @staticmethod
     def attach(conn, tables, con=None):
@@ -555,14 +562,25 @@ def test_run_discovery_db_profiles_and_finds_the_join():
 def test_run_discovery_db_records_source_descriptors():
     conn = {"db_type": "fake", "host": "h", "database": "app", "user": "u", "password": "p"}
     r = run_discovery_db(conn, ["customers", "orders"])
-    assert r.sources["orders"] == "fake://h/app/app.orders"
+    assert r.sources["orders"] == "fake://h/app/fake_default_schema.orders"
 
 
-def test_run_discovery_db_schema_defaults_to_database_when_absent():
+def test_run_discovery_db_sources_schema_comes_from_the_connector():
     conn = {"db_type": "fake", "host": "h", "database": "app", "user": "u", "password": "p"}
     r = run_discovery_db(conn, ["customers"])
-    assert r.sources["customers"] == "fake://h/app/app.customers"
+    assert r.sources["customers"] == "fake://h/app/fake_default_schema.customers"
 ```
+
+> **Note (added after code review, before this task was built — already reflected above):**
+> An earlier version of this step had `_FakeConnector` with no `schema()` at all, and the
+> expected descriptor was `"fake://h/app/app.orders"` — using the fixture's `database` ("app")
+> as a stand-in for schema. That's exactly the bug this task's own pipeline code had: computing
+> the descriptor's schema from `database` instead of asking the connector. Because the fake's
+> database and its real schema happened to coincide, that version of the test could never catch
+> the bug. `_FakeConnector.schema()` now deliberately returns a *different* value
+> (`"fake_default_schema"`) than the database name, so these two tests only pass if
+> `run_discovery_db` truly delegates to `connector.schema(conn)` — see Step 3's `schema()`
+> rename and the fixed `run_discovery_db` body below.
 
 - [ ] **Step 2: Run to verify it fails**
 
@@ -620,16 +638,30 @@ def run_discovery_db(conn: dict, tables: list[str],
 
     conn: {"db_type": "postgres"|"mysql", "host", "port"?, "database", "user",
     "password", "schema"?}. `schema` defaults to "public" for postgres and to
-    `database` for mysql (mysql has no separate schema concept) — see each
-    connector's own `_schema()`.
+    `database` for mysql (mysql has no separate schema concept) — ask the
+    connector that was just used, via its own `schema()`, rather than
+    re-deriving a guess here (see the note below).
     """
     connector = connector_for(conn["db_type"])
     con, tables = connector.attach(conn, tables, con)
-    schema = conn.get("schema") or conn["database"]
+    schema = connector.schema(conn)
     sources = {t: f"{conn['db_type']}://{conn['host']}/{conn['database']}/{schema}.{t}"
               for t in tables}
     return _from_con(con, tables, sources)
 ```
+
+> **Note (learned from this task's own code review):** the first version of this function
+> computed `schema = conn.get("schema") or conn["database"]` itself, instead of asking the
+> connector it had just called. That's wrong for Postgres with no `"schema"` key — the
+> connector actually profiles against `"public"` (its own default, from `postgres.schema()`),
+> but this line would have claimed `conn["database"]` instead, a silently incorrect provenance
+> string. The fix: each connector's `_schema()` (Tasks 2/3) is promoted to a public `schema()`,
+> and this function delegates to it (`connector.schema(conn)`) instead of guessing — the exact
+> same "ask the thing that did the work, don't re-derive" principle Tasks 2/3's own fixes
+> already established for connection-string escaping. `discovery/sources/postgres.py` and
+> `discovery/sources/mysql.py`'s `_schema()` (shown earlier in Tasks 2 and 3) should be read as
+> `schema()` (no leading underscore) from this task onward — it's part of the public connector
+> interface now, alongside `list_tables`/`attach`.
 
 - [ ] **Step 4: Modify `discovery/__init__.py`**
 

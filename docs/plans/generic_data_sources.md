@@ -108,15 +108,16 @@ whole flow:
 - The password is sent once, straight into the new publish call for encryption — never
   written to browser storage or the manifest.
 
-## Known open issue — not deferred, needs resolving before/while building
+## Dataset access — decision
 
-Today's dataset ACL (dataset choice comes from the user's Cube security context, not
-routing) assumes "everything lives in our one warehouse, scoped by Postgres schema." A live DB-origin dataset's data-level isolation comes
-instead from whatever the supplied connection's own credentials/schema already allow — a
-different mechanism sitting alongside the old one, not a drop-in replacement. This needs a
-deliberate look (does the app-level "who can see this dataset" gate still apply unchanged on
-top? almost certainly yes, but worth confirming) before live sources ship, not something to
-discover after the fact.
+This feature does not add per-user or per-dataset access control. `agent/graph/agent.py`'s
+existing `VIEW_SCOPE` (one global, comma-separated allow-list of view names, set via the
+`AGENT_VIEW_SCOPE` env var) stays exactly as it is — already documented in its own comment
+as "replace this when users get per-dataset access." A live DB-origin dataset is visible to
+every chat session the same way a CSV-origin dataset already is, unless the operator
+restricts `AGENT_VIEW_SCOPE` themselves. Real per-user ACL (tied to login, roles, or Cube's
+security context) is a separate, later initiative — `VIEW_SCOPE` is left as the extension
+point for anyone who wants to wire one in.
 
 ## Deferred (separate, later initiatives)
 
@@ -131,3 +132,5 @@ discover after the fact.
 - Row sampling/capping for large tables — not needed: non-copy profiling queries run against
   the live source (with pushdown), never materializing a local copy, so table size isn't the
   risk it would be if we copied first.
+- Real per-user/per-dataset ACL (login, roles, or Cube security-context-based) — see
+  "Dataset access — decision" above; `VIEW_SCOPE` stays the one global placeholder.

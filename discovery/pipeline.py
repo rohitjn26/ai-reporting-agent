@@ -15,6 +15,7 @@ from .explain import explain_grain, explain_join
 from .grain import GrainResult, detect_all
 from .joins import JoinCandidate, classify_joins, discover_joins
 from .profile import TableProfile, load_folder, profile_all
+from .sources import connector_for
 
 
 @dataclass
@@ -23,7 +24,8 @@ class DiscoveryResult:
     grains: dict[str, GrainResult]
     accepted: list[JoinCandidate]
     uncertain: list[JoinCandidate]
-    sources: dict[str, str] = field(default_factory=dict)  # table -> CSV path
+    sources: dict[str, str] = field(default_factory=dict)  # table -> source descriptor
+    # (a CSV path, or a "<db_type>://<host>/<database>/<schema>.<table>" string)
 
     def bridges(self) -> list[str]:
         """Tables whose whole grain is made of foreign-key columns = junctions."""
@@ -83,14 +85,48 @@ class DiscoveryResult:
         return {**j.to_dict(), "why": explain_join(j, self.profiles)}
 
 
-def run_discovery(files: list[str | Path],
-                  con: duckdb.DuckDBPyConnection | None = None) -> DiscoveryResult:
-    con, tables = load_folder(files, con)
+def _from_con(con: duckdb.DuckDBPyConnection, tables: list[str],
+               sources: dict[str, str]) -> DiscoveryResult:
+    """profile -> grain -> joins, once (con, tables) already exist — shared by
+    run_discovery (CSV) and run_discovery_db (live Postgres/MySQL)."""
     profiles = profile_all(con, tables)
     grains = detect_all(con, profiles)
     candidates = discover_joins(con, profiles, grains)
-
     accepted, uncertain = classify_joins(candidates)
-
-    sources = {Path(f).stem: str(Path(f).resolve()) for f in files}
     return DiscoveryResult(profiles, grains, accepted, uncertain, sources)
+
+
+def run_discovery(files: list[str | Path],
+                  con: duckdb.DuckDBPyConnection | None = None) -> DiscoveryResult:
+    con, tables = load_folder(files, con)
+    sources = {Path(f).stem: str(Path(f).resolve()) for f in files}
+    return _from_con(con, tables, sources)
+
+
+def run_discovery_db(conn: dict, tables: list[str],
+                     con: duckdb.DuckDBPyConnection | None = None) -> DiscoveryResult:
+    """Same as run_discovery, but `tables` come live from a Postgres/MySQL
+    connection instead of CSV files — no data is copied. Each db_type's
+    `attach()` switches the connection into the source's schema (see
+    discovery/sources/_duckdb_source.py's `use_schema`) so `tables` resolve
+    by bare name directly against the source, with profiling running right
+    against it. This does NOT SQL-scope access to just `tables` — every
+    table in the source's schema becomes reachable on `con` after this call,
+    not only the ones requested (a DuckDB view per table would have kept
+    that scoping, but crashes on at least one real engine when profiling
+    aggregates through it). Nothing downstream exploits that wider reach
+    today: `_from_con` and everything it calls only ever touch the exact
+    `tables` list. Any future caller that enumerates or queries beyond
+    `tables` on this `con` must not assume `attach()` already restricted it.
+
+    conn: {"db_type": "postgres"|"mysql", "host", "port"?, "database", "user",
+    "password", "schema"?}. `schema` defaults to "public" for postgres and to
+    `database` for mysql (mysql has no separate schema concept) — see each
+    connector's own `schema()`.
+    """
+    connector = connector_for(conn["db_type"])
+    con, tables = connector.attach(conn, tables, con)
+    schema = connector.schema(conn)
+    sources = {t: f"{conn['db_type']}://{conn['host']}/{conn['database']}/{schema}.{t}"
+              for t in tables}
+    return _from_con(con, tables, sources)

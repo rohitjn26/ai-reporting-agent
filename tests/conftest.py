@@ -103,6 +103,77 @@ def live_library_server(library_server_mod):
         postgres.stop()
 
 
+@pytest.fixture(scope="session")
+def live_postgres_source():
+    """A disposable Postgres seeded with customers/orders (one FK), as a
+    connector-ready conn dict. Skips if Docker is unavailable."""
+    try:
+        from testcontainers.community.postgres import PostgresContainer
+    except Exception as exc:
+        pytest.skip(f"testcontainers not available: {exc}")
+    try:
+        pg = PostgresContainer("postgres:16-alpine")
+        pg.start()
+    except Exception as exc:
+        pytest.skip(f"could not start Postgres container (is Docker running?): {exc}")
+    try:
+        import pg8000.dbapi
+
+        conn = {"db_type": "postgres", "host": pg.get_container_host_ip(),
+                "port": pg.get_exposed_port(5432), "database": pg.dbname,
+                "user": pg.username, "password": pg.password, "schema": "public"}
+        db = pg8000.dbapi.connect(user=conn["user"], password=conn["password"],
+                                  host=conn["host"], port=int(conn["port"]),
+                                  database=conn["database"])
+        cur = db.cursor()
+        cur.execute("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        cur.execute("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Lin')")
+        cur.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount NUMERIC)")
+        cur.execute("INSERT INTO orders VALUES (1, 1, 10.5), (2, 1, 20.0), (3, 2, 5.0)")
+        db.commit()
+        db.close()
+        yield conn
+    finally:
+        pg.stop()
+
+
+@pytest.fixture(scope="session")
+def live_mysql_source():
+    """A disposable MySQL seeded with customers/orders (one FK), as a
+    connector-ready conn dict. Skips if Docker is unavailable. Seeded through
+    DuckDB's own mysql extension, so no extra MySQL driver dependency is needed."""
+    try:
+        from testcontainers.community.mysql import MySqlContainer
+    except Exception as exc:
+        pytest.skip(f"testcontainers not available: {exc}")
+    try:
+        mysql_c = MySqlContainer("mysql:8.0")
+        mysql_c.start()
+    except Exception as exc:
+        pytest.skip(f"could not start MySQL container (is Docker running?): {exc}")
+    try:
+        import duckdb
+
+        conn = {"db_type": "mysql", "host": mysql_c.get_container_host_ip(),
+                "port": mysql_c.get_exposed_port(3306), "database": mysql_c.dbname,
+                "user": mysql_c.username, "password": mysql_c.password}
+        seed = duckdb.connect()
+        seed.execute("INSTALL mysql; LOAD mysql;")
+        seed.execute(
+            f"ATTACH 'host={conn['host']} port={conn['port']} user={conn['user']} "
+            f"password={conn['password']} database={conn['database']}' AS seed (TYPE mysql)"
+        )
+        seed.execute("CREATE TABLE seed.customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        seed.execute("INSERT INTO seed.customers VALUES (1, 'Ada'), (2, 'Lin')")
+        seed.execute("CREATE TABLE seed.orders "
+                     "(id INT PRIMARY KEY, customer_id INT, amount DECIMAL(10,2))")
+        seed.execute("INSERT INTO seed.orders VALUES (1, 1, 10.5), (2, 1, 20.0), (3, 2, 5.0)")
+        seed.close()
+        yield conn
+    finally:
+        mysql_c.stop()
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
         s.bind(("127.0.0.1", 0))

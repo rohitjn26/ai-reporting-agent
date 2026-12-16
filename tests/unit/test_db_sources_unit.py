@@ -95,3 +95,16 @@ def test_mysql_port_must_be_numeric():
     conn = {"host": "h", "port": "3306' ) ; SELECT 'pwned", "database": "d", "user": "u", "password": "p"}
     with pytest.raises(ValueError):
         mysql._conn_string(conn)
+
+
+from discovery.sources import connector_for  # noqa: E402
+
+
+def test_connector_for_known_types():
+    assert connector_for("postgres") is postgres
+    assert connector_for("mysql") is mysql
+
+
+def test_connector_for_unknown_type_raises():
+    with pytest.raises(ValueError, match="Unknown db_type 'snowflake'"):
+        connector_for("snowflake")

@@ -55,13 +55,13 @@ from discovery.sources import postgres  # noqa: E402
 def test_postgres_url_defaults_schema_and_port():
     conn = {"host": "db.example.com", "database": "shop", "user": "ro", "password": "p@ss/w:ord"}
     assert postgres._url(conn) == "postgresql://ro:p%40ss%2Fw%3Aord@db.example.com:5432/shop"
-    assert postgres._schema(conn) == "public"
+    assert postgres.schema(conn) == "public"
 
 
 def test_postgres_url_and_schema_can_be_overridden():
     conn = {"host": "h", "port": 5555, "database": "d", "user": "u", "password": "p", "schema": "sales"}
     assert postgres._url(conn) == "postgresql://u:p@h:5555/d"
-    assert postgres._schema(conn) == "sales"
+    assert postgres.schema(conn) == "sales"
 
 
 def test_postgres_url_quotes_host_and_database_against_quote_injection():
@@ -76,7 +76,7 @@ from discovery.sources import mysql  # noqa: E402
 
 def test_mysql_schema_is_the_database_name():
     conn = {"host": "h", "database": "shop", "user": "u", "password": "p"}
-    assert mysql._schema(conn) == "shop"
+    assert mysql.schema(conn) == "shop"
     assert mysql._conn_string(conn) == "host=h port=3306 user=u password=p database=shop"
 
 

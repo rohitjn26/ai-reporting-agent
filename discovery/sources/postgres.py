@@ -22,7 +22,7 @@ def _url(conn: dict) -> str:
     return f"postgresql://{user}:{password}@{host}:{port}/{database}"
 
 
-def _schema(conn: dict) -> str:
+def schema(conn: dict) -> str:
     return conn.get("schema") or "public"
 
 
@@ -31,7 +31,7 @@ def list_tables(conn: dict) -> list[str]:
     try:
         con.execute("INSTALL postgres; LOAD postgres;")
         con.execute(f"ATTACH '{_url(conn)}' AS src (TYPE postgres, READ_ONLY)")
-        return _ds.list_tables(con, _schema(conn))
+        return _ds.list_tables(con, schema(conn))
     finally:
         con.close()
 
@@ -42,5 +42,5 @@ def attach(conn: dict, tables: list[str],
     con = con or duckdb.connect()
     con.execute("INSTALL postgres; LOAD postgres;")
     con.execute(f"ATTACH '{_url(conn)}' AS src (TYPE postgres, READ_ONLY)")
-    _ds.attach_views(con, _schema(conn), tables)
+    _ds.attach_views(con, schema(conn), tables)
     return con, tables

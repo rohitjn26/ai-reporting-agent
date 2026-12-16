@@ -31,7 +31,7 @@ def _conn_string(conn: dict) -> str:
             f"database={_sql_escape(conn['database'])}")
 
 
-def _schema(conn: dict) -> str:
+def schema(conn: dict) -> str:
     return conn["database"]
 
 
@@ -40,7 +40,7 @@ def list_tables(conn: dict) -> list[str]:
     try:
         con.execute("INSTALL mysql; LOAD mysql;")
         con.execute(f"ATTACH '{_conn_string(conn)}' AS src (TYPE mysql, READ_ONLY)")
-        return _ds.list_tables(con, _schema(conn))
+        return _ds.list_tables(con, schema(conn))
     finally:
         con.close()
 
@@ -51,5 +51,5 @@ def attach(conn: dict, tables: list[str],
     con = con or duckdb.connect()
     con.execute("INSTALL mysql; LOAD mysql;")
     con.execute(f"ATTACH '{_conn_string(conn)}' AS src (TYPE mysql, READ_ONLY)")
-    _ds.attach_views(con, _schema(conn), tables)
+    _ds.attach_views(con, schema(conn), tables)
     return con, tables

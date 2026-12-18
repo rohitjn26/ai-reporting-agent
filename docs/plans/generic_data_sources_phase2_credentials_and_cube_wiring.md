@@ -145,10 +145,26 @@ In `_bootstrap()`, add a second `CREATE TABLE IF NOT EXISTS` right after the exi
         """))
 ```
 
-Add this new section near the end of the file (after the existing typed CRUD routes, before nothing — it's the last section):
+Add this new section **right after the existing `CUBE_CONFIG`-specific routes
+(`@app.delete("/v1/CUBE_CONFIG/{config_id}", ...)`) and before the generic
+`@app.get("/v1/{resource_type}")` section** — not at the end of the file.
+FastAPI/Starlette matches routes in registration order, not by specificity:
+the generic `/v1/{resource_type}/{config_id}` routes would otherwise match
+`/v1/CONNECTION/{dataset}` first and shadow it with a silent
+`404 Unknown resource type 'CONNECTION'` on every request (confirmed by hand
+— placing it at the file's end, as an earlier draft of this plan said to,
+genuinely breaks this). This is exactly why the file's own `CUBE_CONFIG`
+routes already sit before that same generic section; this new section joins
+them there for the same reason, not a new one:
 
 ```python
 # ── Connections (dataset_connections) ────────────────────────────────────────
+# Placed here, before the generic /v1/{resource_type} routes below, for the
+# same reason the CUBE_CONFIG-specific routes above are: FastAPI matches by
+# registration order, not specificity, so a literal path like
+# /v1/CONNECTION/{dataset} must be declared before the generic
+# /v1/{resource_type}/{config_id} catch-all or that shadows it (and 404s with
+# "Unknown resource type 'CONNECTION'").
 # A dedicated table, not the cube_configs SCD2 resource model above: a
 # connection has no version history to roll back to (if it changes, it's
 # overwritten — keeping old rows around would mean keeping old passwords
@@ -906,5 +922,5 @@ git commit -m "test: e2e proof that a dataSource-tagged cube queries its live so
 ## Self-review
 
 - **Spec coverage:** the design doc's "2. Credential storage" and "3. Cube-side wiring" sections (`docs/plans/generic_data_sources.md`) are both fully covered — encrypted `dataset_connections` + `/v1/CONNECTION` (Task 1), dataSource/live-schema cube generation (Task 2), the no-copy publish path (Task 3), dataSource-aware `driverFactory`/`dbType` + `dataSource` pass-through (Task 4), proven end to end against the real Cube image (Task 5). "4. UI flow" is explicitly Phase 3, not here.
-- **Placeholder scan:** none — every step has complete code. Four things not in the original design doc were found and closed while writing this plan, each verified by hand rather than left to a review round: Pydantic v2's `schema`-field-name warning (worked around with an alias), Cube's separate `dbType` requirement alongside `driverFactory` (without it, every dataSource-routed query fails outright), a naming collision where Task 4's first draft of `cube.js` read the same `LIBRARY_URL` env var as the pre-existing `data-models/library.js` but assumed a different shape for it (fixed to derive the `/CONNECTION` endpoint the same way the existing code already derives `/VIEW` — one env var, one shape), and the `host.docker.internal` vs. `get_container_host_ip()` distinction needed for Task 5's own test to reach other containers correctly.
+- **Placeholder scan:** none — every step has complete code. Five things not in the original design doc were found and closed, four of them verified by hand before this plan's tasks were ever dispatched, and the fifth — a real bug, not a documentation gap — caught by Task 1's own implementer during execution: Pydantic v2's `schema`-field-name warning (worked around with an alias), Cube's separate `dbType` requirement alongside `driverFactory` (without it, every dataSource-routed query fails outright), a naming collision where Task 4's first draft of `cube.js` read the same `LIBRARY_URL` env var as the pre-existing `data-models/library.js` but assumed a different shape for it (fixed to derive the `/CONNECTION` endpoint the same way the existing code already derives `/VIEW` — one env var, one shape), the `host.docker.internal` vs. `get_container_host_ip()` distinction needed for Task 5's own test to reach other containers correctly, and Task 1's original "add this near the end of the file" instruction, which would have shipped a `/v1/CONNECTION` API silently shadowed by FastAPI's generic `/v1/{resource_type}` catch-all (fixed by moving the section next to the existing `CUBE_CONFIG`-specific routes, which already sit before that same catch-all for the identical reason — Task 1's text above now reflects the corrected placement).
 - **Type consistency:** the `conn` dict shape (`db_type`, `host`, `port`, `database`, `user`, `password`, `schema`) is identical across Phase 1's connectors, library's `ConnectionUpsert`/`_connection_to_dict` (Task 1), `discovery/publish.py`'s `register_connection` (Task 3), and Task 5's test — one shape, used the same way everywhere. `draft["live"]` (`{"db_type", "schema"}`) is set in Task 2, read in Task 3, and not reinterpreted anywhere else.

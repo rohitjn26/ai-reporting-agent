@@ -11,13 +11,31 @@ class _NoHealthFilter(logging.Filter):
 
 
 logging.getLogger("uvicorn.access").addFilter(_NoHealthFilter())
-from pydantic import BaseModel
+from cryptography.fernet import Fernet, InvalidToken
+from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import Session
 
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://postgres:postgres@localhost:5433/library")
 
 engine = create_engine(DATABASE_URL, pool_pre_ping=True)
+
+# shortcut: a committed dev-only key, matching this repo's other dev secrets
+# (e.g. CUBEJS_API_SECRET's "local-dev-secret" in docker-compose.yml) — generate
+# a real one (`Fernet.generate_key()`) and set it via LIBRARY_SECRET_KEY for
+# anything beyond a local, single-user install.
+LIBRARY_SECRET_KEY = os.environ.get(
+    "LIBRARY_SECRET_KEY", "0BJ1gClgRdRla2ApZ667SuR5ZYLLGWu4HuOailevIiY=")
+_fernet = Fernet(LIBRARY_SECRET_KEY.encode())
+
+
+def _encrypt_password(password: str) -> bytes:
+    return _fernet.encrypt(password.encode())
+
+
+def _decrypt_password(token: bytes) -> str:
+    return _fernet.decrypt(bytes(token)).decode()
+
 
 app = FastAPI(title="Reporting Library")
 
@@ -58,6 +76,20 @@ def _bootstrap():
         conn.execute(text("""
             CREATE UNIQUE INDEX IF NOT EXISTS cube_configs_one_current
             ON cube_configs (key) WHERE is_current
+        """))
+        conn.execute(text("""
+            CREATE TABLE IF NOT EXISTS dataset_connections (
+                dataset            VARCHAR(255) PRIMARY KEY,
+                db_type            VARCHAR(50)  NOT NULL,
+                host               VARCHAR(255) NOT NULL,
+                port               INTEGER      NOT NULL,
+                db_name            VARCHAR(255) NOT NULL,
+                db_user            VARCHAR(255) NOT NULL,
+                db_schema          VARCHAR(255),
+                password_encrypted BYTEA        NOT NULL,
+                created_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW(),
+                updated_at         TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+            )
         """))
 
 
@@ -311,6 +343,92 @@ def update_config(config_id: str, body: CubeConfigUpdate):
 @app.delete("/v1/CUBE_CONFIG/{config_id}", status_code=204)
 def delete_config(config_id: str):
     _delete_resource(config_id)
+
+
+# ── Connections (dataset_connections) ────────────────────────────────────────
+# A dedicated table, not the cube_configs SCD2 resource model above: a
+# connection has no version history to roll back to (if it changes, it's
+# overwritten — keeping old rows around would mean keeping old passwords
+# around), and it carries a secret the generic CRUD helpers were never built
+# to handle. Fetched only by Cube's driverFactory, over the private docker
+# network — see cube/cube-conf/cube.js.
+#
+# Declared here, before the generic /v1/{resource_type} routes below (same
+# reason CUBE_CONFIG's own routes are declared above, not below, that generic
+# section): FastAPI/Starlette matches routes in registration order, not by
+# specificity, so a literal path like /v1/CONNECTION/{dataset} must be
+# registered before /v1/{resource_type}/{config_id} or the generic handler
+# shadows it (and 404s with "Unknown resource type 'CONNECTION'").
+
+class ConnectionUpsert(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+    db_type: str
+    host: str
+    port: int
+    database: str
+    user: str
+    password: str
+    db_schema: Optional[str] = Field(default=None, alias="schema")
+
+
+def _connection_to_dict(row) -> dict:
+    return {
+        "dataset": row.dataset, "db_type": row.db_type, "host": row.host,
+        "port": row.port, "database": row.db_name, "user": row.db_user,
+        "schema": row.db_schema,
+    }
+
+
+@app.put("/v1/CONNECTION/{dataset}")
+def put_connection(dataset: str, body: ConnectionUpsert):
+    encrypted = _encrypt_password(body.password)
+    with Session(engine) as session:
+        row = session.execute(
+            text("""
+                INSERT INTO dataset_connections
+                    (dataset, db_type, host, port, db_name, db_user, db_schema,
+                     password_encrypted, updated_at)
+                VALUES (:dataset, :db_type, :host, :port, :db_name, :db_user, :db_schema,
+                        :password_encrypted, NOW())
+                ON CONFLICT (dataset) DO UPDATE SET
+                    db_type = EXCLUDED.db_type, host = EXCLUDED.host, port = EXCLUDED.port,
+                    db_name = EXCLUDED.db_name, db_user = EXCLUDED.db_user,
+                    db_schema = EXCLUDED.db_schema,
+                    password_encrypted = EXCLUDED.password_encrypted, updated_at = NOW()
+                RETURNING *
+            """),
+            {"dataset": dataset, "db_type": body.db_type, "host": body.host, "port": body.port,
+             "db_name": body.database, "db_user": body.user, "db_schema": body.db_schema,
+             "password_encrypted": encrypted},
+        ).fetchone()
+        session.commit()
+    return _connection_to_dict(row)
+
+
+@app.get("/v1/CONNECTION/{dataset}")
+def get_connection(dataset: str):
+    with Session(engine) as session:
+        row = session.execute(
+            text("SELECT * FROM dataset_connections WHERE dataset = :d"), {"d": dataset}
+        ).fetchone()
+    if not row:
+        raise HTTPException(status_code=404, detail="Not found")
+    try:
+        password = _decrypt_password(row.password_encrypted)
+    except InvalidToken:
+        raise HTTPException(status_code=500, detail="Stored password could not be decrypted "
+                            "— LIBRARY_SECRET_KEY may have changed since it was saved.")
+    return {**_connection_to_dict(row), "password": password}
+
+
+@app.delete("/v1/CONNECTION/{dataset}", status_code=204)
+def delete_connection(dataset: str):
+    with Session(engine) as session:
+        result = session.execute(
+            text("DELETE FROM dataset_connections WHERE dataset = :d"), {"d": dataset})
+        session.commit()
+    if result.rowcount == 0:
+        raise HTTPException(status_code=404, detail="Not found")
 
 
 # ── Routes: generic type-aware (GRAPH, DASHBOARD, also CUBE_CONFIG) ───────────

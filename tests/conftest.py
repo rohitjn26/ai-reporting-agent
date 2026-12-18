@@ -46,6 +46,14 @@ def library_server_mod():
     return _load_by_path("library_server_under_test", "mcp/library_server.py")
 
 
+@pytest.fixture(scope="session")
+def library_app_mod():
+    """The `library/app.py` module (pure helpers only — password encryption
+    doesn't touch the DB, so this is safe to load without a live Postgres;
+    `create_engine` itself doesn't connect, only queries do)."""
+    return _load_by_path("library_app_pure_under_test", "library/app.py")
+
+
 # ── End-to-end: disposable Postgres + the library API running for real ────────
 
 @pytest.fixture(scope="session")

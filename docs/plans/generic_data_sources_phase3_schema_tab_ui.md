@@ -8,9 +8,9 @@
 
 This is Phase 3 of 3 (see `docs/plans/generic_data_sources.md` for the full design, and the Phase 1/2 plans for what this builds on — both already merged/PR'd: Postgres/MySQL discovery connectors with no copy, and `library`'s encrypted connection store + Cube's dataSource-aware wiring). This is the last phase of the original three-phase plan.
 
-**A real limitation, stated plainly rather than glossed over:** this repo has no browser-automation tooling available in this environment (confirmed: no Playwright/Selenium/Puppeteer anywhere in the repo or its dependencies, and no browser tool available to the agent executing this plan). Tasks 1–2 (backend) get real pytest coverage, the same rigor as every prior task in Phases 1–2. Tasks 3–4 (front-end HTML/JS) can be verified for syntax and logic by reading, and the whole chain can be verified by driving the real HTTP endpoints in the exact sequence the browser JS would (Task 5) — but nobody acting on this plan can *see* the rendered page or click a button in it. **Task 5 ends with an explicit, unskippable request for a human to do that one remaining check** — this is not a gap to design around, it's the honest boundary of what's automatable here.
+**This repo has no browser-automation tooling today** (confirmed: no Playwright/Selenium/Puppeteer anywhere in the repo or its dependencies). Task 6 adds `playwright`/`pytest-playwright` as new dev dependencies and writes a real, browser-driven test of the new toggle/form/table-picker — not a manual ask to a human, an automated one. Getting there costs something real, verified by hand before writing this plan: **`ui.py`'s own startup (`build_agent()`) eagerly connects to `cube-mcp`/`library-mcp` and fails outright if they're unreachable** (confirmed by directly calling `build_agent()` with bogus MCP URLs — it raised, not hung, within seconds). A bare `TestClient(ui.app)` (the pattern Tasks 1–2's tests use, and the one `tests/unit/test_explore.py` already uses) never triggers FastAPI's lifespan at all unless used as a `with` block, which is exactly why today's unit tests don't hit this — but a *real* browser needs a *really running* server, and that server won't start without the full local stack (`library`, `library-mcp`, `cube`, `cube-mcp`, `postgres`) reachable. Task 6's test therefore needs that whole stack up, via `make up`, plus a disposable Postgres standing in for the live source being connected to — and, like running `make up` normally, it cannot run alongside another instance of this stack already bound to the same host ports. That's not a new constraint this test introduces; it's the same one anyone already hits running this app twice on one machine.
 
-**Tech Stack:** Python (FastAPI, the existing `agent/ui.py`), vanilla JS in a single HTML file (`agent/static/index.html`, ~3,300 lines — this repo's whole front end, no framework, no build step, no test framework — all pre-existing facts about this codebase, not something this phase introduces or should fix), pytest + `fastapi.testclient.TestClient` (already used elsewhere in this repo, e.g. `tests/unit/test_explore.py`) for the backend endpoints, `testcontainers` for Task 5's real-container proof.
+**Tech Stack:** Python (FastAPI, the existing `agent/ui.py`), vanilla JS in a single HTML file (`agent/static/index.html`, ~3,300 lines — this repo's whole front end, no framework, no build step — all pre-existing facts about this codebase, not something this phase introduces or should fix), pytest + `fastapi.testclient.TestClient` (already used elsewhere in this repo, e.g. `tests/unit/test_explore.py`) for the backend endpoints, `testcontainers` for Task 5's real-container proof, `playwright`/`pytest-playwright` (new) for Task 6's real-browser proof.
 
 ---
 
@@ -22,6 +22,8 @@ This is Phase 3 of 3 (see `docs/plans/generic_data_sources.md` for the full desi
 | `agent/static/index.html` (modify) | A Folder/Database source toggle in the Schema tab; a connection form + Test connection button + table checklist for the database path; `runDiscovery()`/`refreshDraft()`/`publishDraft()` branch on which source is active. |
 | `tests/unit/test_discovery_ui.py` | New file. `TestClient(ui.app)` tests for the four endpoint changes above, with `discovery`/`discovery.sources`/`discovery.publish` functions monkeypatched — no real Docker needed for these. |
 | `tests/e2e/test_discovery_ui_db_flow_e2e.py` | New file. Drives the real endpoints, in the real sequence the browser JS uses, against a real disposable Postgres — the backend-side proof that the whole new flow actually works end to end. |
+| `requirements-dev.txt` (modify) | Add `playwright` and `pytest-playwright`. |
+| `tests/e2e/test_schema_tab_browser_e2e.py` | New file. Brings up the full local stack (`make up`) plus a disposable "live source" Postgres, starts a real `ui.py`, and drives a real headless browser through the Folder/Database toggle, connection form, table picker, discovery run, and publish — the one check in this whole plan that needs an actual rendered page. |
 
 ---
 
@@ -668,12 +670,12 @@ git commit -m "feat: wire the database source through discovery, draft generatio
 
 ---
 
-### Task 5: End-to-end proof, and the one check that needs a human
+### Task 5: Backend end-to-end proof
 
 **Files:**
 - Create: `tests/e2e/test_discovery_ui_db_flow_e2e.py`
 
-> **What this task can prove, and what it genuinely cannot:** it can drive the real `agent/ui.py` endpoints, through `TestClient`, in the *exact sequence* the new front-end JS now makes — `/discovery/db/tables` → `/discovery/run` → `/discovery/semantic` → `/discovery/publish` — against a real disposable Postgres standing in for a live source, and a real disposable `library` (same `live_library_server` fixture used throughout Phases 1–2), proving the whole backend chain this phase adds is wired correctly, start to finish. It **cannot** prove the browser renders the new toggle/form correctly, that clicking "Test connection" actually calls the right JS function, or that the page doesn't have a typo that silently breaks it — nothing in this repo's toolchain can see a rendered page. That one remaining check is Step 3 below, and it is addressed to a person, not automated.
+> **What this task proves, and what it deliberately leaves to Task 6:** it drives the real `agent/ui.py` endpoints, through `TestClient`, in the *exact sequence* the new front-end JS now makes — `/discovery/db/tables` → `/discovery/run` → `/discovery/semantic` → `/discovery/publish` — against a real disposable Postgres standing in for a live source, and a real disposable `library` (same `live_library_server` fixture used throughout Phases 1–2), proving the whole backend chain this phase adds is wired correctly, start to finish. It does **not** prove the browser renders the new toggle/form correctly or that clicking "Test connection" actually calls the right JS function — `TestClient` never renders anything. Task 6 is the one that does that, with a real headless browser; this task is deliberately lighter (no full stack, no Playwright) so the backend logic gets fast, cheap, isolated coverage on its own.
 
 - [ ] **Step 1: Write the test**
 
@@ -790,15 +792,217 @@ git add tests/e2e/test_discovery_ui_db_flow_e2e.py
 git commit -m "test: e2e proof of the Schema tab's database-source flow, start to finish"
 ```
 
-- [ ] **Step 5: The one check that needs a human — ask for it explicitly, don't skip past it**
+This task's own scope ends here — Task 6 is the real-browser proof, not a follow-up ask to a human.
 
-In the final report for this task (and in whatever this phase's PR description says), state plainly: *every backend endpoint this phase touches has been proven against real containers; the new Folder/Database toggle, connection form, and table picker in `agent/static/index.html` have only been read for correctness, never seen rendered or clicked, because no browser-automation tool is available in this environment.* Ask the user (or whoever reviews this PR) to run `make up && make ui`, open the Schema tab, switch to "Database," enter a real Postgres' or MySQL's credentials, click Test connection, pick tables, run discovery, review the joins, and publish — once, before merging. This is not a formality; it is the only remaining unverified surface in the whole three-phase plan.
+---
+
+### Task 6: Browser-driven proof — the full stack, a real server, a real page
+
+**Files:**
+- Modify: `requirements-dev.txt`
+- Create: `tests/e2e/test_schema_tab_browser_e2e.py`
+
+> **Verified before writing this task, each by hand, not assumed:** `playwright install chromium` downloads and launches cleanly in this environment (confirmed: launched headless Chromium, set page content, read it back). `ChatAnthropic(model=...)` construction succeeds with a dummy, non-empty `ANTHROPIC_API_KEY` string — no eager call to Anthropic's API happens at construction time — so this test doesn't need a real key. `agent/ui.py`'s own `__main__` block reads `UI_PORT` from the environment (default `8501`) before picking a free port, so a test can force a specific, less-likely-to-collide port rather than scraping it from stdout. **The one fact that makes this test's setup heavy, confirmed by directly calling `build_agent()` against bogus MCP URLs and watching it fail within seconds (not hang):** `ui.py`'s lifespan calls `build_agent()`, which calls `MultiServerMCPClient(...).get_tools()` against `cube-mcp`/`library-mcp` — if they're not reachable, the server never starts. There is no way around this without changing `ui.py`'s own startup behavior, which is out of scope here; the test instead brings up the real stack via the project's own `make up`/`make down`, the same tooling a person already uses.
+
+- [ ] **Step 1: Add the new dev dependencies**
+
+Add two lines to `requirements-dev.txt` (keep everything else in the file exactly as it is):
+
+```
+playwright==1.66.1
+pytest-playwright==0.10.0
+```
+
+Then install them and the browser binary:
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/playwright install chromium
+```
+
+- [ ] **Step 2: Write the test**
+
+Create `tests/e2e/test_schema_tab_browser_e2e.py`:
+
+```python
+"""Browser-driven proof that the Schema tab's Folder/Database toggle
+(Phase 3) actually renders and works when clicked — not just that its
+backend endpoints behave correctly in isolation (Task 5's job). Brings up
+the full local stack via this project's own `make up`/`make down` (ui.py's
+own startup needs cube-mcp/library-mcp reachable — see this task's header
+note), plus a disposable Postgres standing in for the live source being
+connected to, then drives a real headless Chromium through connect → test
+connection → pick tables → run discovery → review → publish.
+
+Needs Docker, free stack ports (same constraint as running `make up`
+normally — skips, doesn't fail, if another instance already holds them),
+and the chromium browser installed (`playwright install chromium`). Slow
+relative to the rest of this suite (building/starting ~5 containers) —
+that's inherent to what it's proving, not a bug in the test.
+"""
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import httpx
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+pytestmark = pytest.mark.e2e
+
+UI_PORT = "18501"
+UI_BASE = f"http://127.0.0.1:{UI_PORT}"
+
+
+@pytest.fixture(scope="module")
+def local_stack():
+    try:
+        subprocess.run(["docker", "ps"], check=True, capture_output=True, timeout=10)
+    except Exception as exc:
+        pytest.skip(f"Docker not available: {exc}")
+    try:
+        subprocess.run(["make", "up"], cwd=REPO_ROOT, check=True, timeout=600,
+                       capture_output=True, text=True)
+    except subprocess.CalledProcessError as exc:
+        pytest.skip("`make up` failed — often a port conflict with another running "
+                   f"instance of this stack (this test needs the same free ports `make up` "
+                   f"normally does): {exc.stderr[-500:] if exc.stderr else exc}")
+    try:
+        yield REPO_ROOT
+    finally:
+        subprocess.run(["make", "down"], cwd=REPO_ROOT, timeout=120)
+
+
+@pytest.fixture(scope="module")
+def ui_server(local_stack):
+    env = {**os.environ, "ANTHROPIC_API_KEY": "dummy-test-key-not-called", "UI_PORT": UI_PORT}
+    proc = subprocess.Popen(
+        [str(REPO_ROOT / ".venv" / "bin" / "python"), "ui.py"],
+        cwd=local_stack / "agent", env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+    )
+    deadline = time.time() + 30
+    ready = False
+    while time.time() < deadline:
+        try:
+            if httpx.get(UI_BASE, timeout=2).status_code == 200:
+                ready = True
+                break
+        except Exception:
+            pass
+        if proc.poll() is not None:
+            break
+        time.sleep(1)
+    if not ready:
+        out = proc.stdout.read() if proc.stdout else ""
+        proc.terminate()
+        pytest.fail(f"ui.py did not become ready in time. Output:\n{out[-3000:]}")
+    try:
+        yield UI_BASE
+    finally:
+        proc.terminate()
+        try:
+            proc.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+@pytest.fixture(scope="module")
+def live_source_db_browser():
+    """A disposable Postgres standing in for the live source the browser
+    will connect to — separate from the stack's own warehouse Postgres."""
+    try:
+        from testcontainers.community.postgres import PostgresContainer
+    except Exception as exc:
+        pytest.skip(f"testcontainers not available: {exc}")
+    try:
+        pg = PostgresContainer("postgres:16-alpine", dbname="shop", username="ro", password="ro-pass")
+        pg.start()
+    except Exception as exc:
+        pytest.skip(f"could not start Postgres container (is Docker running?): {exc}")
+    try:
+        import pg8000.dbapi
+        db = pg8000.dbapi.connect(user="ro", password="ro-pass", host=pg.get_container_host_ip(),
+                                  port=int(pg.get_exposed_port(5432)), database="shop")
+        cur = db.cursor()
+        cur.execute("CREATE TABLE customers (id INT PRIMARY KEY, name VARCHAR(50))")
+        cur.execute("INSERT INTO customers VALUES (1, 'Ada'), (2, 'Lin')")
+        cur.execute("CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, amount NUMERIC)")
+        cur.execute("INSERT INTO orders VALUES (1, 1, 10.5), (2, 1, 20.0), (3, 2, 5.0)")
+        db.commit()
+        db.close()
+        yield pg
+    finally:
+        pg.stop()
+
+
+def test_connect_a_live_database_through_the_schema_tab(ui_server, live_source_db_browser, page):
+    page.on("dialog", lambda dialog: dialog.accept())  # publishDraft()'s confirm()
+
+    page.goto(ui_server)
+    page.click("#src-db-btn")
+    page.fill("#db-host", live_source_db_browser.get_container_host_ip())
+    page.fill("#db-port", str(live_source_db_browser.get_exposed_port(5432)))
+    page.fill("#db-database", "shop")
+    page.fill("#db-user", "ro")
+    page.fill("#db-password", "ro-pass")
+    page.click("#db-test-btn")
+
+    page.wait_for_selector(".db-table-cb", timeout=15000)
+    assert page.locator(".db-table-cb").count() == 2
+    assert page.is_enabled("#run-btn")
+
+    page.click("#run-btn")
+    page.wait_for_function(
+        "document.getElementById('scan-status').textContent.includes('accepted')", timeout=20000)
+    assert "1 accepted" in page.locator("#scan-status").text_content()
+
+    page.fill("#dataset-input", "pw_live_test")
+    page.click("text=Semantic layer")
+    page.wait_for_function(
+        "document.getElementById('draft-publish') && !document.getElementById('draft-publish').disabled",
+        timeout=15000)
+
+    page.click("#draft-publish")
+    page.wait_for_function(
+        "document.getElementById('publish-status').textContent.includes('Published')", timeout=30000)
+    status_text = page.locator("#publish-status").text_content()
+    assert "Published" in status_text and "err" not in (
+        page.get_attribute("#publish-status", "class") or "")
+
+    resp = httpx.get(f"{ui_server}/discovery/datasets/pw_live_test", timeout=10)
+    assert resp.status_code == 200
+    manifest = resp.json()
+    assert manifest["live"] == {"db_type": "postgres", "schema": "public"}
+```
+
+- [ ] **Step 3: Run to verify it passes**
+
+Run: `.venv/bin/python -m pytest -m e2e tests/e2e/test_schema_tab_browser_e2e.py -v`
+Expected: 1 passed. **This will skip, not fail, if another instance of this stack already holds the same ports** — that's correct behavior, not a bug; re-run it once nothing else is using them (`make down` in whichever checkout is holding them, then retry). If it genuinely fails rather than skips, debug it for real: check the captured `ui.py` stdout in the failure message first (it's included on both the readiness-timeout path and left in the subprocess for inspection), then narrow down whether it's a selector that doesn't match current markup (Task 3/4's own HTML/JS may have landed slightly differently than this test assumes — a real, first-time-exercised integration gap, same as every other e2e task in Phases 1–3 has found at least once) versus a genuine backend issue (already covered by Task 5, so less likely to be new here).
+
+- [ ] **Step 4: Run the full suite**
+
+Run: `.venv/bin/python -m pytest -q`
+Expected: all passed.
+
+- [ ] **Step 5: Commit**
+
+```bash
+git add requirements-dev.txt tests/e2e/test_schema_tab_browser_e2e.py
+git commit -m "test: browser-driven proof of the Schema tab's live-database flow"
+```
 
 ---
 
 ## Self-review
 
 - **Spec coverage:** the design doc's "4. UI flow" section (`docs/plans/generic_data_sources.md`) is fully covered — the Folder/Database toggle, the Test connection table picker (Task 3), `/discovery/run` accepting `{db, tables}` (Task 1), the publish-time connection send with no password persisted anywhere (Tasks 2 and 4), and the review screens staying untouched because they only ever look at the `DiscoveryResult`/draft (confirmed true by reading every endpoint and JS function this phase touches, not assumed from the design doc alone).
-- **Placeholder scan:** none in the code itself. One real, stated limitation — no browser-automation tooling exists here — is not a placeholder; it's an honest boundary, addressed explicitly in Task 5 rather than quietly assumed away.
+- **Placeholder scan:** none in the code itself. One instance of real sloppiness caught and fixed while writing this plan, not left in: Task 6's `ui_server` fixture originally had a dead `X if False else Y` expression in its subprocess command — harmless (always evaluated to `Y`) but exactly the kind of leftover-reasoning cruft that shouldn't ship; removed, left as plain `Y`. The browser-automation gap that motivated Task 6 in the first place is no longer a placeholder either — it was a real limitation when this plan was first drafted, and is now closed by Task 6 itself rather than deferred to a human.
 - **A design refinement, recorded here for anyone reading this plan after Phase 2:** the original design doc's sketch had the front-end computing/sending a pre-resolved `live: {db_type, schema}`. This plan has the backend resolve `schema` from the same `db` connection already flowing through `/discovery/db/tables` and `/discovery/run`, via each connector's own `schema()` from Phase 1/2 — avoiding a second, JS-side copy of logic that already exists and is already tested in Python. The front-end never computes a schema default itself.
 - **Type consistency:** the `db`/`conn` dict shape (`db_type`, `host`, `port`, `database`, `user`, `password`, `schema`) is the same one Phase 1's connectors, Phase 2's `ConnectionUpsert`/`register_connection`, and this phase's three endpoints and four JS functions all use — one shape, threaded through consistently, never reshaped at any hop.

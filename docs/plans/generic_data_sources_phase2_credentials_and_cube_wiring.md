@@ -823,17 +823,6 @@ def live_source_db():
         pg.stop()
 
 
-@pytest.fixture(scope="module")
-def cube_container():
-    """The real repo-shipped cube.js/builder.js, running against the real
-    cubejs/cube image, pointed at the live library server (see below)."""
-    try:
-        from testcontainers.core.container import DockerContainer
-    except Exception as exc:
-        pytest.skip(f"testcontainers not available: {exc}")
-    yield DockerContainer  # placeholder import check only; real container built per-test below
-
-
 def _put_library_connection(library_url: str, dataset: str, conn: dict) -> None:
     resp = httpx.put(f"{library_url}/v1/CONNECTION/{dataset}", json=conn, timeout=10)
     resp.raise_for_status()
@@ -912,7 +901,8 @@ def test_dataset_cube_queries_the_live_source_not_the_warehouse(
                 last_err = str(e)
             time.sleep(1)
         else:
-            pytest.fail(f"cube never registered {dataset}_customers in time: {last_err}")
+            pytest.fail(f"cube never registered {dataset}_customers in time: {last_err}\n"
+                       f"cube container logs:\n{cube.get_logs()}")
 
         q = json.dumps({"measures": [f"{dataset}_customers.count"]})
         load = httpx.get(f"{base}/cubejs-api/v1/load", params={"query": q},
@@ -922,6 +912,13 @@ def test_dataset_cube_queries_the_live_source_not_the_warehouse(
         assert body["dataSource"] == dataset
         assert body["data"] == [{f"{dataset}_customers.count": "2"}]
 ```
+
+> **Note (added after this task's own code review):** an earlier draft of this test also had a
+> `cube_container` fixture that was never actually used — the real container is built and torn
+> down entirely inline in the test body above, via the `DockerContainer` imported at the top of
+> the test function. That dead fixture has been removed from the text above; it existed only as
+> a leftover from an earlier extraction attempt and would have misled a future reader into
+> thinking container lifecycle was fixture-managed when it isn't.
 
 - [ ] **Step 2: Run to verify it passes**
 
@@ -947,3 +944,4 @@ git commit -m "test: e2e proof that a dataSource-tagged cube queries its live so
 - **Spec coverage:** the design doc's "2. Credential storage" and "3. Cube-side wiring" sections (`docs/plans/generic_data_sources.md`) are both fully covered — encrypted `dataset_connections` + `/v1/CONNECTION` (Task 1), dataSource/live-schema cube generation (Task 2), the no-copy publish path (Task 3), dataSource-aware `driverFactory`/`dbType` + `dataSource` pass-through (Task 4), proven end to end against the real Cube image (Task 5). "4. UI flow" is explicitly Phase 3, not here.
 - **Placeholder scan:** none — every step has complete code. Six things not in the original design doc were found and closed, four of them verified by hand before this plan's tasks were ever dispatched, and two more — real bugs, not documentation gaps — caught during execution by the implementers/reviewers of the tasks they belong to: Pydantic v2's `schema`-field-name warning (worked around with an alias), Cube's separate `dbType` requirement alongside `driverFactory` (without it, every dataSource-routed query fails outright), a naming collision where Task 4's first draft of `cube.js` read the same `LIBRARY_URL` env var as the pre-existing `data-models/library.js` but assumed a different shape for it (fixed to derive the `/CONNECTION` endpoint the same way the existing code already derives `/VIEW` — one env var, one shape), the `host.docker.internal` vs. `get_container_host_ip()` distinction needed for Task 5's own test to reach other containers correctly, Task 1's original "add this near the end of the file" instruction, which would have shipped a `/v1/CONNECTION` API silently shadowed by FastAPI's generic `/v1/{resource_type}` catch-all (fixed by moving the section next to the existing `CUBE_CONFIG`-specific routes, which already sit before that same catch-all for the identical reason — Task 1's text above now reflects the corrected placement), and Task 4's `driverFor` silently defaulting to Postgres for any unrecognized `db_type` instead of failing loudly (fixed to throw, and to share one `isDefaultDataSource` check with `dbType` instead of two independent copies — Task 4's text above now reflects this).
 - **Type consistency:** the `conn` dict shape (`db_type`, `host`, `port`, `database`, `user`, `password`, `schema`) is identical across Phase 1's connectors, library's `ConnectionUpsert`/`_connection_to_dict` (Task 1), `discovery/publish.py`'s `register_connection` (Task 3), and Task 5's test — one shape, used the same way everywhere. `draft["live"]` (`{"db_type", "schema"}`) is set in Task 2, read in Task 3, and not reinterpreted anywhere else.
+- **Whole-plan check (after Task 5, with all 5 tasks done):** a final cross-task review confirmed the plan's own Goal/Architecture promises are genuinely closed end to end — `library`'s encrypted store, Cube's dataSource-aware wiring, and discovery's draft generation all connect the way the top of this document says they would, with no loose end silently deferred between tasks that nobody picked up. Task 5's own first draft had two small, real issues, fixed and reflected in its text above: a dead, never-used `cube_container` fixture (removed), and a timeout failure message that didn't include the Cube container's own logs (added, via `cube.get_logs()`) — neither affected the already-passing happy path, both make a future CI flake here actually debuggable.

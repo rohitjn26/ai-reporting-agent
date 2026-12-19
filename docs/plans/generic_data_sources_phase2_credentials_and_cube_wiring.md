@@ -601,6 +601,7 @@ git commit -m "feat: register_connection — no-copy publish path for live-sourc
 **Files:**
 - Modify: `cube/cube-conf/cube.js`
 - Modify: `cube/package.json`
+- Modify: `cube/package-lock.json` (regenerated via `npm install` after the `package.json` change — `cube/Dockerfile`'s `RUN npm ci` requires the lockfile to match `package.json` exactly, so this isn't optional; expect a large, purely-additive diff, not something to hand-edit)
 - Modify: `cube/data-models/dynamic/model/cubes/builder.js`
 
 > **Verified before writing this task, against the real `cubejs/cube:v1.6.40` image (this repo has no JS test framework at all, so this was checked by hand with throwaway Docker containers, the same way Phase 1 hand-verified DuckDB SQL):**
@@ -633,6 +634,8 @@ const connectionUrl = (dataSource) =>
   (process.env.LIBRARY_URL || 'http://library:3001/v1/CUBE_CONFIG')
     .replace(/\/[^/]+$/, '/CONNECTION') + `/${dataSource}`;
 
+const isDefaultDataSource = (ds) => !ds || ds === 'default';
+
 // Live datasets' connections are fetched from library once per dataSource and
 // cached for this process's lifetime — a connection doesn't change while Cube
 // is running (publishing a new one restarts the stack today; see the Phase 1
@@ -656,17 +659,19 @@ function driverFor(conn) {
     host: conn.host, port: conn.port, database: conn.database,
     user: conn.user, password: conn.password,
   };
-  return conn.db_type === 'mysql' ? new MySqlDriver(opts) : new PostgresDriver(opts);
+  if (conn.db_type === 'mysql') return new MySqlDriver(opts);
+  if (conn.db_type === 'postgres') return new PostgresDriver(opts);
+  throw new Error(`unsupported db_type '${conn.db_type}' for dataSource connection`);
 }
 
 module.exports = {
   dbType: async ({ dataSource } = {}) => {
-    if (!dataSource || dataSource === 'default') return 'postgres';
+    if (isDefaultDataSource(dataSource)) return 'postgres';
     return (await fetchConnection(dataSource)).db_type;
   },
 
   driverFactory: async ({ dataSource } = {}) => {
-    if (!dataSource || dataSource === 'default') {
+    if (isDefaultDataSource(dataSource)) {
       return new PostgresDriver({
         host:     process.env.CUBEJS_DB_HOST     || 'postgres',
         port:     parseInt(process.env.CUBEJS_DB_PORT || '5432'),
@@ -703,6 +708,16 @@ module.exports = {
 };
 ```
 
+> **Note (added after this task's own code review):** `driverFor` originally defaulted to
+> `PostgresDriver` for anything that wasn't exactly `'mysql'`, while `dbType` passed the raw
+> `db_type` string through unfiltered — the two could disagree (Cube believing one dialect,
+> the actual driver being Postgres) for a typo'd or miscased `db_type` (Task 1's
+> `ConnectionUpsert.db_type` has no enum constraint). Fixed to throw on anything outside
+> `{'postgres', 'mysql'}` instead of defaulting, shown above. The duplicated
+> `!dataSource || dataSource === 'default'` check (both `dbType` and `driverFactory` had their
+> own copy) is now the shared `isDefaultDataSource` helper, also shown above — one place to
+> change if a third "this means the warehouse" value is ever needed.
+
 - [ ] **Step 3: Modify `cube/data-models/dynamic/model/cubes/builder.js`**
 
 In the `cube(cubeName, {...})` call (step 1's base-cube registration), add one line right after the existing `...(cubeData.description ? { description: cubeData.description } : {}),` line:
@@ -719,24 +734,32 @@ This repo has no JS test framework (confirmed: no `package.json` test script, no
 cd cube
 node -e "require('./cube-conf/cube.js'); console.log('cube.js loads without a syntax error')"
 ```
-Expected: prints the message, no error (this only checks the file parses and its top-level `require`s resolve — it does not run `driverFactory`/`dbType`, which need a live Cube process to call them).
+Expected: prints the message, no error (this only checks the file parses and its top-level `require`s resolve — it does not run `driverFactory`/`dbType`, which need a live Cube process to call them). If `node_modules` doesn't exist yet, run `npm install` first (this is also what regenerates `package-lock.json` for Step 1's dependency addition — see the Files list above). A bare `node --check cube-conf/cube.js` also works and needs no `node_modules` at all, if you just want the syntax check.
 
-Then rebuild and smoke-test the real stack against the unmodified warehouse (proving the `dataSource` default-path — no `dataSource`/`'default'` — still behaves exactly as before this task, since every existing CSV-origin dataset relies on that path):
+Then attempt to rebuild and smoke-test the real stack against the unmodified warehouse (proving the `dataSource` default-path — no `dataSource`/`'default'` — still behaves exactly as before this task, since every existing CSV-origin dataset relies on that path):
 
 ```bash
 cd ..
+docker ps   # check first: if ports 4000/3001/5432 are already bound by another
+            # project's containers (e.g. a different checkout of this repo
+            # already running), `make up` will fail to bind them — a real,
+            # expected outcome in a dev environment, not a bug. Don't stop
+            # someone else's containers to free the ports; skip straight to
+            # the syntax check above as sufficient verification for this step,
+            # and let Task 5 (its own isolated, ephemeral containers) be the
+            # thing that actually proves the dataSource-aware path works.
 make up
 curl -sf -H "Authorization: $(grep CUBEJS_API_SECRET docker-compose.yml | head -1 | awk '{print $2}')" \
   http://localhost:4000/cubejs-api/v1/meta | head -c 200
 ```
-Expected: a JSON response starting with `{"cubes":[...` (not an error) — confirms the default (no-dataSource) path through the new async `dbType`/`driverFactory` still compiles and serves the existing warehouse-backed cubes correctly. `make down` afterward to leave the stack as you found it.
+Expected, if `make up` succeeds: a JSON response starting with `{"cubes":[...` (not an error) — confirms the default (no-dataSource) path through the new async `dbType`/`driverFactory` still compiles and serves the existing warehouse-backed cubes correctly. `make down` afterward to leave the stack as you found it (only affects this worktree's own isolated docker-compose project, scoped by its directory name — confirm no name collision with any other running checkout before assuming this).
 
 (Task 5 is the real proof that the *dataSource-aware* path — the actual point of this task — works end to end against a live, non-default source; this step only guards against a syntax error or an accidental regression on the path every existing dataset already depends on.)
 
 - [ ] **Step 5: Commit**
 
 ```bash
-git add cube/cube-conf/cube.js cube/package.json cube/data-models/dynamic/model/cubes/builder.js
+git add cube/cube-conf/cube.js cube/package.json cube/package-lock.json cube/data-models/dynamic/model/cubes/builder.js
 git commit -m "feat: Cube's driverFactory/dbType fetch a live dataset's connection from library"
 ```
 
@@ -922,5 +945,5 @@ git commit -m "test: e2e proof that a dataSource-tagged cube queries its live so
 ## Self-review
 
 - **Spec coverage:** the design doc's "2. Credential storage" and "3. Cube-side wiring" sections (`docs/plans/generic_data_sources.md`) are both fully covered — encrypted `dataset_connections` + `/v1/CONNECTION` (Task 1), dataSource/live-schema cube generation (Task 2), the no-copy publish path (Task 3), dataSource-aware `driverFactory`/`dbType` + `dataSource` pass-through (Task 4), proven end to end against the real Cube image (Task 5). "4. UI flow" is explicitly Phase 3, not here.
-- **Placeholder scan:** none — every step has complete code. Five things not in the original design doc were found and closed, four of them verified by hand before this plan's tasks were ever dispatched, and the fifth — a real bug, not a documentation gap — caught by Task 1's own implementer during execution: Pydantic v2's `schema`-field-name warning (worked around with an alias), Cube's separate `dbType` requirement alongside `driverFactory` (without it, every dataSource-routed query fails outright), a naming collision where Task 4's first draft of `cube.js` read the same `LIBRARY_URL` env var as the pre-existing `data-models/library.js` but assumed a different shape for it (fixed to derive the `/CONNECTION` endpoint the same way the existing code already derives `/VIEW` — one env var, one shape), the `host.docker.internal` vs. `get_container_host_ip()` distinction needed for Task 5's own test to reach other containers correctly, and Task 1's original "add this near the end of the file" instruction, which would have shipped a `/v1/CONNECTION` API silently shadowed by FastAPI's generic `/v1/{resource_type}` catch-all (fixed by moving the section next to the existing `CUBE_CONFIG`-specific routes, which already sit before that same catch-all for the identical reason — Task 1's text above now reflects the corrected placement).
+- **Placeholder scan:** none — every step has complete code. Six things not in the original design doc were found and closed, four of them verified by hand before this plan's tasks were ever dispatched, and two more — real bugs, not documentation gaps — caught during execution by the implementers/reviewers of the tasks they belong to: Pydantic v2's `schema`-field-name warning (worked around with an alias), Cube's separate `dbType` requirement alongside `driverFactory` (without it, every dataSource-routed query fails outright), a naming collision where Task 4's first draft of `cube.js` read the same `LIBRARY_URL` env var as the pre-existing `data-models/library.js` but assumed a different shape for it (fixed to derive the `/CONNECTION` endpoint the same way the existing code already derives `/VIEW` — one env var, one shape), the `host.docker.internal` vs. `get_container_host_ip()` distinction needed for Task 5's own test to reach other containers correctly, Task 1's original "add this near the end of the file" instruction, which would have shipped a `/v1/CONNECTION` API silently shadowed by FastAPI's generic `/v1/{resource_type}` catch-all (fixed by moving the section next to the existing `CUBE_CONFIG`-specific routes, which already sit before that same catch-all for the identical reason — Task 1's text above now reflects the corrected placement), and Task 4's `driverFor` silently defaulting to Postgres for any unrecognized `db_type` instead of failing loudly (fixed to throw, and to share one `isDefaultDataSource` check with `dbType` instead of two independent copies — Task 4's text above now reflects this).
 - **Type consistency:** the `conn` dict shape (`db_type`, `host`, `port`, `database`, `user`, `password`, `schema`) is identical across Phase 1's connectors, library's `ConnectionUpsert`/`_connection_to_dict` (Task 1), `discovery/publish.py`'s `register_connection` (Task 3), and Task 5's test — one shape, used the same way everywhere. `draft["live"]` (`{"db_type", "schema"}`) is set in Task 2, read in Task 3, and not reinterpreted anywhere else.

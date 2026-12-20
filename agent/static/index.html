@@ -2583,21 +2583,31 @@
       if (plan.dropped_tables && plan.dropped_tables.length) {
         st.className = 'err'; st.textContent = plan.problem; return;
       }
+      const liveSpec = d.live;
+      if (liveSpec && !dbConn) {
+        st.className = 'err'; st.textContent = 'Connection expired — test it again before publishing.'; return;
+      }
+      const isLive = !!liveSpec;
       const list = (label, xs) => xs && xs.length ? '\n' + label + ': ' + xs.join(', ') : '';
       let msg = plan.first_publish
-        ? 'Publish new dataset "' + plan.dataset + '"?\nLoads ' + plan.load_tables.length +
-          ' tables into Postgres schema ' + plan.dataset + '.'
+        ? (isLive
+            ? 'Publish new live dataset "' + plan.dataset + '"? No data is copied — Cube will query ' +
+              dbConn.host + '/' + dbConn.database + ' directly for ' + plan.load_tables.length + ' table(s).'
+            : 'Publish new dataset "' + plan.dataset + '"?\nLoads ' + plan.load_tables.length +
+              ' tables into Postgres schema ' + plan.dataset + '.')
         : 'Add to "' + plan.dataset + '"?' + (plan.load_tables.length
-            ? '\nNew tables to load: ' + plan.load_tables.join(', ')
+            ? '\n' + (isLive ? 'New tables (no copy): ' : 'New tables to load: ') + plan.load_tables.join(', ')
             : '\nNo new tables — only the cubes/views below are updated.') +
-          '\nPublished tables are not reloaded.';
+          (isLive ? '' : '\nPublished tables are not reloaded.');
       msg += list('New cubes', plan.cubes.new) + list('Changed cubes', plan.cubes.changed) +
              list('New views', plan.views.new) + list('Changed views', plan.views.changed);
       if (plan.clashes.length) msg += '\n\nALREADY IN THE LIBRARY — will be overwritten:\n' + plan.clashes.join(', ');
       if (plan.stale.length) msg += '\n\nNo longer produced by this draft (left in place): ' + plan.stale.join(', ');
       if (!confirm(msg)) { st.textContent = 'Publish cancelled.'; return; }
       st.textContent = 'Publishing — loading data, writing the library, reloading Cube…';
-      const res = await postJson('/discovery/publish', { draft: d, force: plan.clashes.length > 0, state: reviewState() });
+      const res = await postJson('/discovery/publish', { draft: d, force: plan.clashes.length > 0,
+                                                          state: reviewState(),
+                                                          ...(isLive ? { conn: dbConn } : {}) });
       if (res.error || res.problem) { st.className = 'err'; st.textContent = res.error || res.problem; return; }
       const rows = Object.entries(res.loaded || {}).map(([t, n]) => t + ' ' + n.toLocaleString() + ' rows');
       st.textContent = 'Published ' + res.dataset + '. ' + (rows.length ? 'Loaded: ' + rows.join(', ') + '. ' : '') +
@@ -2612,6 +2622,7 @@
         '</b> — tick new CSVs, then Run discovery.';
       document.getElementById('dataset-input').readOnly = true;
       scanFolder(); rebuild();
+      if (isLive) dbConn = null;
     } finally { btn.disabled = !draft; }
   }
 
@@ -2663,15 +2674,24 @@
   const edgeId = key => 'edge_' + key.replace(/[^a-zA-Z0-9]/g, '_');
 
   async function runDiscovery() {
-    const files = Array.from(document.querySelectorAll('.file-cb:checked')).map(c => c.value);
     const btn = document.getElementById('run-btn');
     const status = document.getElementById('scan-status');
-    if (files.length < 2) { status.textContent = 'Pick at least two tables.'; return; }
+    let body;
+    if (sourceMode === 'db') {
+      if (!dbConn) { status.textContent = 'Test the connection first.'; return; }
+      const tables = Array.from(document.querySelectorAll('.db-table-cb:checked')).map(c => c.value);
+      if (tables.length < 2) { status.textContent = 'Pick at least two tables.'; return; }
+      body = { db: dbConn, tables };
+    } else {
+      const files = Array.from(document.querySelectorAll('.file-cb:checked')).map(c => c.value);
+      if (files.length < 2) { status.textContent = 'Pick at least two tables.'; return; }
+      body = { files };
+    }
     btn.disabled = true; btn.textContent = 'Running…';
     try {
       const r = await fetch('/discovery/run', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({files})
+        body: JSON.stringify(body)
       });
       const d = await r.json();
       if (d.error) { status.textContent = 'Discovery failed: ' + d.error; return; }
@@ -2689,8 +2709,9 @@
       showNodeInfo(null);
       document.getElementById('describe-status').textContent = Object.keys(aiDesc.tables).length
         ? 'Restored descriptions for ' + Object.keys(aiDesc.tables).length + ' tables from this browser.' : '';
-      const folder = document.getElementById('folder-input').value.trim().replace(/[/]+$/, '');
-      document.getElementById('dataset-input').value = folder.split('/').pop() || '';
+      document.getElementById('dataset-input').value = sourceMode === 'db'
+        ? (dbConn.database || '')
+        : document.getElementById('folder-input').value.trim().replace(/[/]+$/, '').split('/').pop() || '';
       if (openDs) applySavedReview();
       refreshDraft();
       const fresh = Object.values(relState).filter(r => r.fresh).length;
@@ -3107,7 +3128,8 @@
         body: JSON.stringify({ discovery: discData, joins,
                                dataset: document.getElementById('dataset-input').value.trim(),
                                root: document.getElementById('root-select').value,
-                               descriptions: mergedDescriptions() })
+                               descriptions: mergedDescriptions(),
+                               ...(sourceMode === 'db' && dbConn ? { db: dbConn } : {}) })
       });
       const d = await r.json();
       if (seq !== draftSeq) return;

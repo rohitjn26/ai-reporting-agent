@@ -284,6 +284,26 @@ def discovery_browse(path: str | None = None):
         return {"error": str(e)}
 
 
+@app.post("/discovery/db/tables")
+async def discovery_db_tables(request: Request):
+    """List a live Postgres/MySQL source's tables, for the Schema tab's table
+    picker — the live-connection equivalent of /discovery/list for a CSV
+    folder. `db`: {"db_type", "host", "port"?, "database", "user", "password",
+    "schema"?} — the same shape discovery/sources connectors already use."""
+    body = await request.json()
+    db = body.get("db") or {}
+    if not db.get("host") or not db.get("database") or not db.get("user") or not db.get("password"):
+        return {"error": "host, database, user and password are required."}
+    _load_run_discovery()  # puts the repo root on sys.path
+    from discovery.sources import connector_for
+    try:
+        connector = connector_for(db.get("db_type", ""))
+        tables = await asyncio.to_thread(connector.list_tables, db)
+        return {"tables": tables}
+    except Exception as e:
+        return {"error": str(e)}
+
+
 # ── column stats for drill-down (discovery/stats.py) ─────────────────────────
 
 def _stats():
@@ -317,13 +337,23 @@ async def stats_refresh(request: Request):
 
 @app.post("/discovery/run")
 async def discovery_run(request: Request):
-    """Run schema discovery over the chosen CSVs; return graph + joins + grains."""
+    """Run schema discovery over the chosen CSVs, or a live DB's chosen tables."""
     body = await request.json()
+    run_discovery = _load_run_discovery()
+    db = body.get("db")
+    if db:
+        tables = body.get("tables", [])
+        if len(tables) < 2:
+            return {"error": "Pick at least two tables."}
+        from discovery import run_discovery_db
+        try:
+            return await asyncio.to_thread(lambda: run_discovery_db(db, tables).to_dict())
+        except Exception as e:
+            return {"error": str(e)}
     files = body.get("files", [])
     if len(files) < 2:
         return {"error": "Pick at least two tables."}
     try:
-        run_discovery = _load_run_discovery()
         return await asyncio.to_thread(lambda: run_discovery(files).to_dict())
     except Exception as e:
         return {"error": str(e)}

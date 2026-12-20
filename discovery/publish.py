@@ -70,6 +70,20 @@ def load_data(draft: dict, pg_url: str = DEFAULT_PG_URL,
     return loaded
 
 
+def register_connection(draft: dict, conn: dict, library_url: str = LIBRARY_URL) -> dict:
+    """Register a live dataset's connection with library instead of copying its
+    data — the no-copy publish path for a live-origin draft (see load_data for
+    the CSV/copy path). `conn` is the same shape discovery/sources connectors
+    use: {"db_type", "host", "port"?, "database", "user", "password", "schema"?}.
+    Returns the connection as library stored it (no password echoed back)."""
+    ds = draft.get("dataset")
+    if not ds:
+        raise ValueError("draft has no dataset — export it with a dataset name.")
+    if not draft.get("live"):
+        raise ValueError("draft is not live-sourced — use load_data for a CSV draft.")
+    return _request(f"{library_url}/v1/CONNECTION/{ds}", conn, "PUT")
+
+
 # ── manifests ────────────────────────────────────────────────────────────────
 
 def _manifest_path(ds: str) -> Path:
@@ -239,6 +253,7 @@ def record_publish(draft: dict, state: dict | None = None) -> dict:
         "created_at": previous.get("created_at") or now,
         "published_at": now,
         "sources": draft.get("sources") or {},
+        "live": draft.get("live"),
         "tables": sorted(draft.get("sources") or {}),
         "cubes": [c["name"] for c in draft.get("cubes", [])],
         "views": [v["name"] for v in draft.get("views", [])],

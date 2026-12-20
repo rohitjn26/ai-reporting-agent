@@ -491,6 +491,38 @@ def test_semantic_dataset_namespaces_everything(ecommerce):
     assert set(d["sources"]) == {"orders", "order_items", "customers", "products"}
 
 
+def test_semantic_live_cube_gets_datasource_and_real_schema_sql(ecommerce):
+    disc = run_discovery(ecommerce).to_dict()
+    d = draft_semantic_layer(disc, dataset="shop", live={"db_type": "postgres", "schema": "public"})
+    orders = _cube(d, "shop_orders")
+    assert orders["sql"] == '''SELECT * FROM "public"."orders"'''
+    assert orders["dataSource"] == "shop"
+    assert d["live"] == {"db_type": "postgres", "schema": "public"}
+
+
+def test_semantic_live_schema_is_quoted_against_injection(ecommerce):
+    disc = run_discovery(ecommerce).to_dict()
+    d = draft_semantic_layer(disc, dataset="shop",
+                             live={"db_type": "postgres", "schema": 'bad"; drop table x; --'})
+    orders = _cube(d, "shop_orders")
+    assert orders["sql"] == '''SELECT * FROM "bad""; drop table x; --"."orders"'''
+
+
+def test_semantic_non_live_draft_has_no_datasource(ecommerce):
+    disc = run_discovery(ecommerce).to_dict()
+    d = draft_semantic_layer(disc, dataset="shop")
+    orders = _cube(d, "shop_orders")
+    assert orders["sql"] == "SELECT * FROM shop.orders"
+    assert "dataSource" not in orders
+    assert d["live"] is None
+
+
+def test_semantic_live_requires_a_dataset_name(ecommerce):
+    disc = run_discovery(ecommerce).to_dict()
+    with pytest.raises(ValueError, match="live requires a dataset"):
+        draft_semantic_layer(disc, live={"db_type": "postgres", "schema": "public"})
+
+
 def test_dataset_name_is_schema_safe():
     from discovery.semantic import dataset_name
     assert dataset_name("Retail Q3") == "retail_q3"

@@ -361,14 +361,24 @@ async def discovery_run(request: Request):
 
 @app.post("/discovery/semantic")
 async def discovery_semantic(request: Request):
-    """Draft cubes + views from a discovery result and the user-approved joins."""
+    """Draft cubes + views from a discovery result and the user-approved joins.
+    A `db` connection (same shape as /discovery/run) means this draft is
+    live-sourced: the schema is resolved from the connector's own default
+    (postgres: "public" unless given; mysql: always the database name) so the
+    generated cubes point at the source's real schema, not the warehouse."""
     body = await request.json()
     if not body.get("discovery"):
         return {"error": "Run discovery first."}
     try:
         draft = _load_draft_semantic_layer()
+        live = None
+        if body.get("db"):
+            from discovery.sources import connector_for
+            db = body["db"]
+            live = {"db_type": db["db_type"], "schema": connector_for(db["db_type"]).schema(db)}
         return draft(body["discovery"], body.get("joins"), body.get("dataset") or None,
-                     root=body.get("root") or None, descriptions=body.get("descriptions"))
+                     root=body.get("root") or None, descriptions=body.get("descriptions"),
+                     live=live)
     except Exception as e:
         return {"error": str(e)}
 
@@ -419,10 +429,13 @@ async def _reload_cube() -> str:
 
 @app.post("/discovery/publish")
 async def discovery_publish(request: Request):
-    """Publish a draft. dry_run: say what would happen (tables to load, cubes and
-    views new/changed). Otherwise: load only the new tables' CSVs into Postgres,
-    upsert cubes + views, reload Cube — undoing the library writes if the schema
-    doesn't compile — then save the manifest and refresh the new tables' stats."""
+    """Publish a draft. dry_run: say what would happen. Otherwise: for a CSV
+    draft, load only the new tables' CSVs into Postgres and compute parent
+    sizes; for a live draft (draft["live"] set), register its connection
+    (`conn`, the full {db_type, host, port, database, user, password,
+    schema?} — sent once, here, never persisted) with library instead — no
+    data copy. Either way: upsert cubes + views, reload Cube — undoing the
+    library writes if the schema doesn't compile — then save the manifest."""
     body = await request.json()
     draft = body.get("draft") or {}
     pub = _publisher()
@@ -435,12 +448,18 @@ async def discovery_publish(request: Request):
     if body.get("dry_run") or problem:
         return {**plan, "problem": problem}
     try:
-        loaded = await asyncio.to_thread(pub.load_data, draft, pub.DEFAULT_PG_URL, plan["load_tables"])
-        try:   # child counts / totals on parent tables, so "bigger orders rate lower" is findable
-            sizes = await asyncio.to_thread(pub.compute_parent_sizes, draft, pub.DEFAULT_PG_URL)
-            plan["size_dimensions"] = pub.add_size_dimensions(draft, sizes)
-        except Exception as e:   # an optimisation: never fail a publish over it
-            plan["size_dimensions_error"] = str(e)
+        if draft.get("live"):
+            conn = body.get("conn") or {}
+            registered = await asyncio.to_thread(pub.register_connection, draft, conn)
+            loaded = {}
+            plan["registered"] = registered.get("dataset") if registered else None
+        else:
+            loaded = await asyncio.to_thread(pub.load_data, draft, pub.DEFAULT_PG_URL, plan["load_tables"])
+            try:   # child counts / totals on parent tables, so "bigger orders rate lower" is findable
+                sizes = await asyncio.to_thread(pub.compute_parent_sizes, draft, pub.DEFAULT_PG_URL)
+                plan["size_dimensions"] = pub.add_size_dimensions(draft, sizes)
+            except Exception as e:   # an optimisation: never fail a publish over it
+                plan["size_dimensions_error"] = str(e)
         done = await asyncio.to_thread(pub.upsert_library, draft, library)
     except Exception as e:
         return {**plan, "error": f"publish failed: {e}"}
@@ -452,7 +471,7 @@ async def discovery_publish(request: Request):
                 "library changes were undone" + (f" (except {', '.join(failed)})" if failed else "")
                 + ". " + reload}
     await asyncio.to_thread(pub.record_publish, draft, body.get("state"))
-    if plan["load_tables"]:
+    if plan["load_tables"] and not draft.get("live"):
         st = _stats()
         threading.Thread(target=lambda: _safe(st.refresh_stats, draft["dataset"], plan["load_tables"]),
                          daemon=True).start()

@@ -99,3 +99,68 @@ def test_discovery_run_without_db_still_uses_files(client, monkeypatch):
     monkeypatch.setattr(discovery, "run_discovery", lambda files: _FakeResult())
     r = client.post("/discovery/run", json={"files": ["/a.csv", "/b.csv"]})
     assert r.json() == {"tables": {}, "csv": True}
+
+
+def test_discovery_semantic_resolves_live_schema_from_the_connector(client, monkeypatch):
+    monkeypatch.setattr(discovery_sources, "connector_for", _fake_connector_for)
+    captured = {}
+
+    def fake_draft(discovery, joins, dataset, root=None, descriptions=None, live=None):
+        captured["live"] = live
+        return {"ok": True}
+
+    import discovery as discovery_pkg
+    monkeypatch.setattr(discovery_pkg, "draft_semantic_layer", fake_draft)
+    r = client.post("/discovery/semantic", json={
+        "discovery": {"tables": {}}, "dataset": "shop", "db": _DB})
+    assert r.json() == {"ok": True}
+    assert captured["live"] == {"db_type": "postgres", "schema": "public"}
+
+
+def test_discovery_semantic_without_db_passes_live_none(client, monkeypatch):
+    captured = {}
+
+    def fake_draft(discovery, joins, dataset, root=None, descriptions=None, live=None):
+        captured["live"] = live
+        return {"ok": True}
+
+    import discovery as discovery_pkg
+    monkeypatch.setattr(discovery_pkg, "draft_semantic_layer", fake_draft)
+    r = client.post("/discovery/semantic", json={"discovery": {"tables": {}}, "dataset": "shop"})
+    assert r.json() == {"ok": True}
+    assert captured["live"] is None
+
+
+def test_discovery_publish_calls_register_connection_for_a_live_draft(client, monkeypatch):
+    from discovery import publish
+    calls = []
+    monkeypatch.setattr(publish, "library_entries", lambda: {})
+    monkeypatch.setattr(publish, "plan_publish", lambda draft, library: {
+        "dataset": "shop", "load_tables": ["customers"], "dropped_tables": [], "clashes": []})
+    monkeypatch.setattr(publish, "check_publishable", lambda plan, force=False: None)
+    monkeypatch.setattr(publish, "register_connection",
+                        lambda draft, conn: calls.append((draft, conn)) or {"dataset": "shop"})
+    monkeypatch.setattr(publish, "upsert_library", lambda draft, library: [])
+    monkeypatch.setattr(publish, "record_publish", lambda draft, state: None)
+    draft = {"dataset": "shop", "live": {"db_type": "postgres", "schema": "public"}}
+    r = client.post("/discovery/publish", json={"draft": draft, "conn": _DB})
+    assert r.json()["registered"] == "shop"
+    assert calls == [(draft, _DB)]
+
+
+def test_discovery_publish_still_copies_csvs_for_a_non_live_draft(client, monkeypatch):
+    from discovery import publish
+    calls = []
+    monkeypatch.setattr(publish, "library_entries", lambda: {})
+    monkeypatch.setattr(publish, "plan_publish", lambda draft, library: {
+        "dataset": "shop", "load_tables": ["orders"], "dropped_tables": [], "clashes": []})
+    monkeypatch.setattr(publish, "check_publishable", lambda plan, force=False: None)
+    monkeypatch.setattr(publish, "load_data", lambda draft, pg_url, tables: calls.append(tables) or {"orders": 5})
+    monkeypatch.setattr(publish, "compute_parent_sizes", lambda draft, pg_url: {})
+    monkeypatch.setattr(publish, "add_size_dimensions", lambda draft, sizes: [])
+    monkeypatch.setattr(publish, "upsert_library", lambda draft, library: [])
+    monkeypatch.setattr(publish, "record_publish", lambda draft, state: None)
+    draft = {"dataset": "shop"}
+    r = client.post("/discovery/publish", json={"draft": draft})
+    assert r.json()["loaded"] == {"orders": 5}
+    assert calls == [["orders"]]

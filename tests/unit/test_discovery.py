@@ -766,3 +766,40 @@ def test_judge_caches_same_prompt(shelf):
     judge.judge_joins(d, llm=llm, model="m1")
     judge.judge_joins(d, llm=llm, model="m1")
     assert len(llm.prompts) == 1
+
+
+def test_a_native_uuid_key_does_not_crash_against_unrelated_text_columns():
+    """Regression: DuckDB's UUID type is physically a 128-bit int, so a naive
+    `varchar_col = uuid_col` comparison tries to parse the varchar side as a
+    UUID and throws on any non-UUID-shaped value, instead of just returning no
+    match. A live Postgres `uuid` column (this is what the postgres_scanner
+    hands DuckDB — a CSV-loaded column never does this, so this needs a real
+    DuckDB connection, not the CSV fixtures the rest of this file uses) used
+    to crash discover_joins the moment an unrelated text column (e.g. a name)
+    landed in the same "string" family bucket and got tested against it."""
+    from discovery.grain import detect_all
+    from discovery.joins import discover_joins
+    from discovery.profile import profile_all
+
+    con = duckdb.connect()
+    con.execute("CREATE TABLE customers (customer_id UUID, customer_name VARCHAR)")
+    con.execute("""
+        INSERT INTO customers VALUES
+            ('11111111-1111-1111-1111-111111111111', 'Ada Lovelace'),
+            ('22222222-2222-2222-2222-222222222222', 'Grace Hopper')
+    """)
+    con.execute("CREATE TABLE orders (order_id UUID, customer_id UUID)")
+    con.execute("""
+        INSERT INTO orders VALUES
+            ('aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', '11111111-1111-1111-1111-111111111111'),
+            ('bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb', '11111111-1111-1111-1111-111111111111'),
+            ('cccccccc-cccc-cccc-cccc-cccccccccccc', '22222222-2222-2222-2222-222222222222')
+    """)
+
+    profiles = profile_all(con, ["customers", "orders"])
+    grains = detect_all(con, profiles)
+    candidates = discover_joins(con, profiles, grains)  # must not raise
+
+    found = {(c.fk_table, c.fk_column, c.pk_table, c.pk_column) for c in candidates}
+    assert ("orders", "customer_id", "customers", "customer_id") in found
+    assert not any(c.fk_column == "customer_name" for c in candidates)

@@ -168,17 +168,25 @@ def _min_length(con: duckdb.DuckDBPyConnection, table: str, col: str) -> int:
     return row[0] or 0
 
 
-def _containment(con: duckdb.DuckDBPyConnection,
-                 fk_table: str, fk_col: str, pk_table: str, pk_col: str) -> tuple[float, int]:
-    """Fraction of non-null FK values present in the PK column, and orphan count."""
+def _containment(con: duckdb.DuckDBPyConnection, fk_table: str, fk_col: str, pk_table: str,
+                 pk_col: str, as_text: bool = False) -> tuple[float, int]:
+    """Fraction of non-null FK values present in the PK column, and orphan count.
+
+    as_text: both columns are "string" family but not necessarily the same
+    DuckDB type (e.g. a VARCHAR column vs. a native UUID one) — compare as
+    text rather than risk DuckDB's implicit cast (UUID in particular is
+    physically a HUGEINT, so `varchar = uuid_col` crashes on any non-UUID-
+    shaped string instead of just returning no match)."""
     fq, pq = _quote(fk_col), _quote(pk_col)
+    fk_expr = f"fk.{fq}::VARCHAR" if as_text else f"fk.{fq}"
+    pk_expr = f"{pq}::VARCHAR" if as_text else pq
     row = con.execute(
         f"SELECT COUNT(*), "
         f"COUNT(*) FILTER (WHERE pk.k IS NULL) "
         f"FROM {_quote(fk_table)} fk "
-        f"LEFT JOIN (SELECT DISTINCT {pq} AS k FROM {_quote(pk_table)}) pk "
-        f"ON fk.{fq} = pk.k "
-        f"WHERE fk.{fq} IS NOT NULL"
+        f"LEFT JOIN (SELECT DISTINCT {pk_expr} AS k FROM {_quote(pk_table)}) pk "
+        f"ON {fk_expr} = pk.k "
+        f"WHERE {fk_expr} IS NOT NULL"
     ).fetchone()
     non_null, orphans = row
     if not non_null:
@@ -298,7 +306,8 @@ def discover_joins(con: duckdb.DuckDBPyConnection,
                     continue
 
                 # --- exact containment (the verdict) ---
-                containment, orphans = _containment(con, fk_table, fk_col, pk_table, pk_col)
+                containment, orphans = _containment(con, fk_table, fk_col, pk_table, pk_col,
+                                                    as_text=fkp.family == "string")
                 if containment < MIN_CONTAINMENT:
                     continue
 
@@ -331,11 +340,19 @@ def _column_name_match(fk_col: str, pk_col: str) -> bool:
 
 
 def _tuple_containment(con: duckdb.DuckDBPyConnection, fk_table: str, fk_cols, pk_table: str,
-                       pk_cols) -> tuple[float, int, int]:
+                       pk_cols, families=()) -> tuple[float, int, int]:
     """Composite version of _containment: share of FK rows (all columns filled
-    in) whose tuple exists in the PK -> (containment, orphan rows, distinct tuples)."""
-    on = " AND ".join(f"fk.{_quote(f)} = pk.k{i}" for i, f in enumerate(fk_cols))
-    keys = ", ".join(f"{_quote(p)} AS k{i}" for i, p in enumerate(pk_cols))
+    in) whose tuple exists in the PK -> (containment, orphan rows, distinct tuples).
+
+    families: per-column family (parallel to fk_cols/pk_cols) — "string"
+    columns compare as text, same reasoning as _containment's as_text."""
+    fams = list(families) or ["number"] * len(fk_cols)
+    on = " AND ".join(
+        (f"fk.{_quote(f)}::VARCHAR = pk.k{i}" if fam == "string" else f"fk.{_quote(f)} = pk.k{i}")
+        for i, (f, fam) in enumerate(zip(fk_cols, fams)))
+    keys = ", ".join(
+        (f"{_quote(p)}::VARCHAR AS k{i}" if fam == "string" else f"{_quote(p)} AS k{i}")
+        for i, (p, fam) in enumerate(zip(pk_cols, fams)))
     filled = " AND ".join(f"fk.{_quote(f)} IS NOT NULL" for f in fk_cols)
     tup = ", ".join(f"fk.{_quote(f)}" for f in fk_cols)
     non_null, orphans, ndv = con.execute(
@@ -372,13 +389,16 @@ def _composite_joins(con: duckdb.DuckDBPyConnection,
                 options.append([
                     c for c, fkp in fp.columns.items()
                     if fkp.family == pkp.family and _column_name_match(c, k)
-                    and _containment(con, fk_table, c, pk_table, k)[0] >= MIN_CONTAINMENT])
+                    and _containment(con, fk_table, c, pk_table, k,
+                                     as_text=pkp.family == "string")[0] >= MIN_CONTAINMENT])
             own = set(grains[fk_table].key or [])
             for combo in product(*options):
                 # a column used twice, or the FK table's own key (a 1:1 twin table)
                 if len(set(combo)) < len(combo) or set(combo) == own:
                     continue
-                containment, orphans, ndv = _tuple_containment(con, fk_table, combo, pk_table, key)
+                families = [fp.columns[c].family for c in combo]
+                containment, orphans, ndv = _tuple_containment(con, fk_table, combo, pk_table, key,
+                                                               families)
                 if containment < MIN_CONTAINMENT:
                     continue
                 cand = JoinCandidate(

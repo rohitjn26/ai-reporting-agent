@@ -776,6 +776,8 @@
     #draft-publish:disabled { background: #334155; border-color: #334155; color: #64748b; cursor: default; }
     #publish-status { font-size: 0.75rem; color: #94a3b8; margin: 4px 0; white-space: pre-wrap; }
     #publish-status.err { color: #f87171; }
+    #db-status.err { color: #f87171; }
+    #schema-side button.primary.active { background: #1e3a2f; border: 1px solid #22c55e; }
     .draft-empty { color: #475569; font-size: 0.82rem; }
     .draft-sec { font-size: 0.72rem; text-transform: uppercase; letter-spacing: .05em;
       color: #64748b; margin: 14px 0 6px; }
@@ -961,16 +963,45 @@
     </div>
     <div id="ds-status"></div>
 
-    <h2>Data folder</h2>
+    <h2>Source</h2>
     <div class="schema-row">
-      <input id="folder-input" placeholder="/path/to/csv/folder"/>
-      <button class="primary" id="browse-btn" onclick="openBrowse()">Browse…</button>
-      <button class="primary" id="scan-btn" onclick="scanFolder()">Scan</button>
+      <button class="primary active" id="src-folder-btn" onclick="switchSource('folder')">Folder</button>
+      <button class="primary" id="src-db-btn" onclick="switchSource('db')">Database</button>
     </div>
-    <div id="scan-status"></div>
+
+    <div id="folder-source">
+      <h2>Data folder</h2>
+      <div class="schema-row">
+        <input id="folder-input" placeholder="/path/to/csv/folder"/>
+        <button class="primary" id="browse-btn" onclick="openBrowse()">Browse…</button>
+        <button class="primary" id="scan-btn" onclick="scanFolder()">Scan</button>
+      </div>
+      <div id="scan-status"></div>
+    </div>
+
+    <div id="db-source" style="display:none">
+      <h2>Connect to database</h2>
+      <div class="schema-row">
+        <select id="db-type"><option value="postgres">Postgres</option><option value="mysql">MySQL</option></select>
+      </div>
+      <div class="schema-row">
+        <input id="db-host" placeholder="host"/>
+        <input id="db-port" placeholder="port (optional)"/>
+      </div>
+      <div class="schema-row">
+        <input id="db-database" placeholder="database"/>
+        <input id="db-schema" placeholder="schema (optional — defaults to public/the database)"/>
+      </div>
+      <div class="schema-row">
+        <input id="db-user" placeholder="user"/>
+        <input id="db-password" type="password" placeholder="password"/>
+      </div>
+      <button class="primary" id="db-test-btn" onclick="testDbConnection()">Test connection</button>
+      <div id="db-status"></div>
+    </div>
 
     <h2>Tables</h2>
-    <div id="file-list"><span style="color:#475569;font-size:0.82rem">Scan a folder to list CSVs.</span></div>
+    <div id="file-list"><span style="color:#475569;font-size:0.82rem">Scan a folder, or connect to a database, to list tables.</span></div>
     <button class="primary" id="run-btn" onclick="runDiscovery()" disabled>Run discovery</button>
 
     <h2>Column stats <span style="color:#475569;font-weight:normal">— what drill-down splits by</span></h2>
@@ -2342,6 +2373,71 @@
   function fitGraph() { if (cy) { cy.resize(); cy.fit(undefined, 30); } }
   function relayoutGraph() { if (cy) { cy.resize(); cy.layout(GRAPH_LAYOUT).run(); cy.fit(undefined, 30); } }
 
+  // ── database source (Phase 3) ──
+  let sourceMode = 'folder';  // 'folder' | 'db'
+  let dbConn = null;          // {db_type, host, port, database, user, password, schema?}
+                              // in-memory only — never localStorage, never the manifest.
+                              // Sent to /discovery/db/tables, /discovery/run, /discovery/semantic
+                              // (profiling genuinely needs it to connect), and once more, in
+                              // full, to /discovery/publish as `conn` — exactly the points
+                              // where this app already does a live network round trip for
+                              // this dataset; nothing stores it anywhere in between.
+
+  function switchSource(mode) {
+    sourceMode = mode;
+    document.getElementById('src-folder-btn').classList.toggle('active', mode === 'folder');
+    document.getElementById('src-db-btn').classList.toggle('active', mode === 'db');
+    document.getElementById('folder-source').style.display = mode === 'folder' ? '' : 'none';
+    document.getElementById('db-source').style.display = mode === 'db' ? '' : 'none';
+    document.getElementById('file-list').innerHTML =
+      '<span style="color:#475569;font-size:0.82rem">Scan a folder, or connect to a database, to list tables.</span>';
+    document.getElementById('run-btn').disabled = true;
+    dbConn = null;
+  }
+
+  function readDbForm() {
+    const port = document.getElementById('db-port').value.trim();
+    return {
+      db_type: document.getElementById('db-type').value,
+      host: document.getElementById('db-host').value.trim(),
+      ...(port ? { port: parseInt(port, 10) } : {}),
+      database: document.getElementById('db-database').value.trim(),
+      user: document.getElementById('db-user').value.trim(),
+      password: document.getElementById('db-password').value,
+      ...(document.getElementById('db-schema').value.trim()
+          ? { schema: document.getElementById('db-schema').value.trim() } : {}),
+    };
+  }
+
+  async function testDbConnection() {
+    const status = document.getElementById('db-status');
+    const db = readDbForm();
+    document.getElementById('file-list').innerHTML =
+      '<span style="color:#475569;font-size:0.82rem">Scan a folder, or connect to a database, to list tables.</span>';
+    document.getElementById('run-btn').disabled = true;
+    dbConn = null;
+    const rawPort = document.getElementById('db-port').value.trim();
+    if (rawPort && isNaN(parseInt(rawPort, 10))) {
+      status.className = 'err'; status.textContent = 'Port must be a number.'; return;
+    }
+    if (!db.host || !db.database || !db.user) {
+      status.className = 'err'; status.textContent = 'Host, database and user are required.'; return;
+    }
+    status.className = ''; status.textContent = 'Connecting…';
+    const r = await postJson('/discovery/db/tables', { db });
+    if (sourceMode !== 'db') return;   // user switched to Folder mode while this was in flight
+    if (r.error) { status.className = 'err'; status.textContent = r.error; return; }
+    if (!r.tables || !r.tables.length) {
+      status.className = 'err'; status.textContent = 'No tables found.'; return;
+    }
+    dbConn = db;
+    status.className = ''; status.textContent = r.tables.length + ' table(s) found.';
+    document.getElementById('file-list').innerHTML = r.tables.map(t =>
+      '<label><input type="checkbox" class="db-table-cb" value="' + escapeHtml(t).replace(/"/g,'&quot;') + '" checked/> ' +
+      escapeHtml(t) + '</label>').join('');
+    document.getElementById('run-btn').disabled = false;
+  }
+
   async function scanFolder() {
     const folder = document.getElementById('folder-input').value.trim();
     const status = document.getElementById('scan-status');
@@ -2487,21 +2583,31 @@
       if (plan.dropped_tables && plan.dropped_tables.length) {
         st.className = 'err'; st.textContent = plan.problem; return;
       }
+      const liveSpec = d.live;
+      if (liveSpec && !dbConn) {
+        st.className = 'err'; st.textContent = 'Connection expired — test it again before publishing.'; return;
+      }
+      const isLive = !!liveSpec;
       const list = (label, xs) => xs && xs.length ? '\n' + label + ': ' + xs.join(', ') : '';
       let msg = plan.first_publish
-        ? 'Publish new dataset "' + plan.dataset + '"?\nLoads ' + plan.load_tables.length +
-          ' tables into Postgres schema ' + plan.dataset + '.'
+        ? (isLive
+            ? 'Publish new live dataset "' + plan.dataset + '"? No data is copied — Cube will query ' +
+              dbConn.host + '/' + dbConn.database + ' directly for ' + plan.load_tables.length + ' table(s).'
+            : 'Publish new dataset "' + plan.dataset + '"?\nLoads ' + plan.load_tables.length +
+              ' tables into Postgres schema ' + plan.dataset + '.')
         : 'Add to "' + plan.dataset + '"?' + (plan.load_tables.length
-            ? '\nNew tables to load: ' + plan.load_tables.join(', ')
+            ? '\n' + (isLive ? 'New tables (no copy): ' : 'New tables to load: ') + plan.load_tables.join(', ')
             : '\nNo new tables — only the cubes/views below are updated.') +
-          '\nPublished tables are not reloaded.';
+          (isLive ? '' : '\nPublished tables are not reloaded.');
       msg += list('New cubes', plan.cubes.new) + list('Changed cubes', plan.cubes.changed) +
              list('New views', plan.views.new) + list('Changed views', plan.views.changed);
       if (plan.clashes.length) msg += '\n\nALREADY IN THE LIBRARY — will be overwritten:\n' + plan.clashes.join(', ');
       if (plan.stale.length) msg += '\n\nNo longer produced by this draft (left in place): ' + plan.stale.join(', ');
       if (!confirm(msg)) { st.textContent = 'Publish cancelled.'; return; }
       st.textContent = 'Publishing — loading data, writing the library, reloading Cube…';
-      const res = await postJson('/discovery/publish', { draft: d, force: plan.clashes.length > 0, state: reviewState() });
+      const res = await postJson('/discovery/publish', { draft: d, force: plan.clashes.length > 0,
+                                                          state: reviewState(),
+                                                          ...(isLive ? { conn: dbConn } : {}) });
       if (res.error || res.problem) { st.className = 'err'; st.textContent = res.error || res.problem; return; }
       const rows = Object.entries(res.loaded || {}).map(([t, n]) => t + ' ' + n.toLocaleString() + ' rows');
       st.textContent = 'Published ' + res.dataset + '. ' + (rows.length ? 'Loaded: ' + rows.join(', ') + '. ' : '') +
@@ -2516,6 +2622,7 @@
         '</b> — tick new CSVs, then Run discovery.';
       document.getElementById('dataset-input').readOnly = true;
       scanFolder(); rebuild();
+      if (isLive) dbConn = null;
     } finally { btn.disabled = !draft; }
   }
 
@@ -2567,15 +2674,24 @@
   const edgeId = key => 'edge_' + key.replace(/[^a-zA-Z0-9]/g, '_');
 
   async function runDiscovery() {
-    const files = Array.from(document.querySelectorAll('.file-cb:checked')).map(c => c.value);
     const btn = document.getElementById('run-btn');
     const status = document.getElementById('scan-status');
-    if (files.length < 2) { status.textContent = 'Pick at least two tables.'; return; }
+    let body;
+    if (sourceMode === 'db') {
+      if (!dbConn) { status.textContent = 'Test the connection first.'; return; }
+      const tables = Array.from(document.querySelectorAll('.db-table-cb:checked')).map(c => c.value);
+      if (tables.length < 2) { status.textContent = 'Pick at least two tables.'; return; }
+      body = { db: dbConn, tables };
+    } else {
+      const files = Array.from(document.querySelectorAll('.file-cb:checked')).map(c => c.value);
+      if (files.length < 2) { status.textContent = 'Pick at least two tables.'; return; }
+      body = { files };
+    }
     btn.disabled = true; btn.textContent = 'Running…';
     try {
       const r = await fetch('/discovery/run', {
         method: 'POST', headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({files})
+        body: JSON.stringify(body)
       });
       const d = await r.json();
       if (d.error) { status.textContent = 'Discovery failed: ' + d.error; return; }
@@ -2593,8 +2709,9 @@
       showNodeInfo(null);
       document.getElementById('describe-status').textContent = Object.keys(aiDesc.tables).length
         ? 'Restored descriptions for ' + Object.keys(aiDesc.tables).length + ' tables from this browser.' : '';
-      const folder = document.getElementById('folder-input').value.trim().replace(/[/]+$/, '');
-      document.getElementById('dataset-input').value = folder.split('/').pop() || '';
+      document.getElementById('dataset-input').value = sourceMode === 'db'
+        ? (dbConn.database || '')
+        : document.getElementById('folder-input').value.trim().replace(/[/]+$/, '').split('/').pop() || '';
       if (openDs) applySavedReview();
       refreshDraft();
       const fresh = Object.values(relState).filter(r => r.fresh).length;
@@ -3011,7 +3128,8 @@
         body: JSON.stringify({ discovery: discData, joins,
                                dataset: document.getElementById('dataset-input').value.trim(),
                                root: document.getElementById('root-select').value,
-                               descriptions: mergedDescriptions() })
+                               descriptions: mergedDescriptions(),
+                               ...(sourceMode === 'db' && dbConn ? { db: dbConn } : {}) })
       });
       const d = await r.json();
       if (seq !== draftSeq) return;

@@ -46,6 +46,21 @@ def library_server_mod():
     return _load_by_path("library_server_under_test", "mcp/library_server.py")
 
 
+@pytest.fixture(scope="session")
+def library_app_mod():
+    """The `library/app.py` module (pure helpers only — password encryption
+    doesn't touch the DB, so this is safe to load without a live Postgres;
+    `create_engine` itself doesn't connect, only queries do). Default
+    `DATABASE_URL` is plain `postgresql://`, which SQLAlchemy resolves to the
+    psycopg2 dialect at import time (not just on connect) — force the pure-Python
+    pg8000 driver, same as the live e2e fixture below, so this doesn't need
+    psycopg2 installed."""
+    os.environ.setdefault(
+        "DATABASE_URL", "postgresql+pg8000://postgres:postgres@localhost:5433/library"
+    )
+    return _load_by_path("library_app_pure_under_test", "library/app.py")
+
+
 # ── End-to-end: disposable Postgres + the library API running for real ────────
 
 @pytest.fixture(scope="session")

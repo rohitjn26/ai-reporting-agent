@@ -55,6 +55,7 @@ asyncModule(async () => {
           // private cubes' descriptions reach /meta, where the view router reads them
           ...(cubeData.title ? { title: cubeData.title } : {}),
           ...(cubeData.description ? { description: cubeData.description } : {}),
+          ...(cubeData.dataSource ? { dataSource: cubeData.dataSource } : {}),
           refreshKey: { every: '10 second' },
           dimensions: transformDimensions(withSampleBucket(cubeData.dimensions || {})),
           measures:   transformMeasures(withSpreadCompanions(cubeData.measures || {})),

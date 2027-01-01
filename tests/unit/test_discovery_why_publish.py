@@ -220,3 +220,30 @@ def test_size_dimensions_go_into_the_cube_and_listing_views():
     assert "items_count_band" in d["cubes"][0]["data"]["dimensions"]
     entries = d["views"][0]["data"]["cubes"]
     assert entries[0]["includes"] == ["count", "items_count_band"] and entries[1]["includes"] == "*"
+
+
+# ── register_connection (no-copy publish path) ─────────────────────────────
+
+def test_register_connection_requires_a_dataset():
+    from discovery.publish import register_connection
+    with pytest.raises(ValueError, match="dataset"):
+        register_connection({"live": {"db_type": "postgres", "schema": "public"}}, {})
+
+
+def test_register_connection_requires_a_live_draft():
+    from discovery.publish import register_connection
+    with pytest.raises(ValueError, match="not live-sourced"):
+        register_connection({"dataset": "shop"}, {})
+
+
+def test_register_connection_puts_to_library(monkeypatch):
+    from discovery import publish
+    calls = []
+    monkeypatch.setattr(publish, "_request",
+                        lambda url, payload=None, method="GET": calls.append((url, payload, method)) or {"dataset": "shop"})
+    draft = {"dataset": "shop", "live": {"db_type": "postgres", "schema": "public"}}
+    conn = {"db_type": "postgres", "host": "h", "port": 5432, "database": "d",
+            "user": "u", "password": "p", "schema": "public"}
+    result = publish.register_connection(draft, conn, library_url="http://lib")
+    assert calls == [("http://lib/v1/CONNECTION/shop", conn, "PUT")]
+    assert result == {"dataset": "shop"}

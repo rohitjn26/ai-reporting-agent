@@ -58,6 +58,10 @@ def _has_hint(name: str, hints: tuple[str, ...]) -> bool:
     return bool(_tokens(name) & set(hints))
 
 
+def _quote(ident: str) -> str:
+    return '"' + ident.replace('"', '""') + '"'
+
+
 def _title(name: str) -> str:
     return " ".join(w.capitalize() for w in re.split(r"[_\s]+", name) if w)
 
@@ -169,7 +173,8 @@ def _cn(ds: str | None, table: str) -> str:
 
 
 def _build_cube(table: str, prof: dict, grain: dict, role: str,
-                joins: list[dict], notes: list[str], ds: str | None = None) -> dict:
+                joins: list[dict], notes: list[str], ds: str | None = None,
+                live: dict | None = None) -> dict:
     key = grain["key"] or []
     fk_cols = {c for j in joins if j["fk_table"] == table for c in j["fk_columns"]}
     dims: dict[str, dict] = {}
@@ -226,12 +231,21 @@ def _build_cube(table: str, prof: dict, grain: dict, role: str,
                 dims[name] = {"sql": name, "type": "number", "title": t,
                               "description": f"{t} value."}
 
-    data = {
-        "sql": f"SELECT * FROM {ds}.{table}" if ds else f"SELECT * FROM {table}",
-        "name": _cn(ds, table),
-        "public": False,
-        "description": _cube_description(table, key, role),
-    }
+    if live:
+        data = {
+            "sql": f'SELECT * FROM {_quote(live["schema"])}.{_quote(table)}',
+            "dataSource": ds,
+            "name": _cn(ds, table),
+            "public": False,
+            "description": _cube_description(table, key, role),
+        }
+    else:
+        data = {
+            "sql": f"SELECT * FROM {ds}.{table}" if ds else f"SELECT * FROM {table}",
+            "name": _cn(ds, table),
+            "public": False,
+            "description": _cube_description(table, key, role),
+        }
     cube_joins = {
         _cn(ds, j["pk_table"]): {
             "sql": join_sql(j["fk_columns"], j["pk_columns"], _cn(ds, j["pk_table"])),
@@ -602,7 +616,7 @@ def _add_down_joins(plan: dict, cubes: dict[str, dict], notes: list[str], ds: st
 
 def draft_semantic_layer(discovery: dict, joins: list[dict] | None = None,
                          dataset: str | None = None, root: str | None = None,
-                         descriptions: dict | None = None) -> dict:
+                         descriptions: dict | None = None, live: dict | None = None) -> dict:
     """Discovery dict (+ optional approved joins) -> draft cubes, views, roles, notes.
 
     `joins` uses the discovery join shape ({fk:{table,column}, pk:{...},
@@ -614,7 +628,16 @@ def draft_semantic_layer(discovery: dict, joins: list[dict] | None = None,
     other groups (and a missing/unknown root) get the recommended one.
     `descriptions` ({"tables": {...}, "views": {root: {title, description}}},
     see describe.py) replaces the placeholder names and descriptions.
+    `live` ({"db_type": "postgres"|"mysql", "schema": <the source's own schema>}),
+    when given, means this dataset's tables are never copied: every cube gets
+    `dataSource` set to the dataset namespace (Cube looks it up via
+    cube/cube-conf/cube.js's driverFactory) and `sql` pointing at the source's
+    own schema, quoted against injection — not `<dataset>.<table>` in the
+    warehouse. Requires `dataset` (there has to be a namespace to key the
+    dataSource/credential by).
     """
+    if live and not dataset:
+        raise ValueError("live requires a dataset name — it's the dataSource/credential key.")
     descriptions = descriptions or {}
     ds = dataset_name(dataset) if dataset else None
     notes: list[str] = []
@@ -625,7 +648,7 @@ def draft_semantic_layer(discovery: dict, joins: list[dict] | None = None,
                          f"{j['relationship']} fans out; kept on the cube, left out of views.")
     roles = classify_tables(discovery, approved)
     cubes = {t: _build_cube(t, discovery["tables"][t], discovery["grains"][t],
-                            roles[t], approved, notes, ds)
+                            roles[t], approved, notes, ds, live)
              for t in discovery["tables"]}
     _apply_descriptions(cubes, descriptions.get("tables") or {})
     comps = _components(list(discovery["tables"]), approved)
@@ -643,6 +666,7 @@ def draft_semantic_layer(discovery: dict, joins: list[dict] | None = None,
     sources = discovery.get("sources", {})
     return {
         "dataset": ds,
+        "live": live,
         # table -> CSV, for loading the data (only tables that made it into cubes)
         "sources": {t: sources[t] for t in discovery["tables"] if t in sources},
         "roles": {_cn(ds, t): r for t, r in roles.items()},
